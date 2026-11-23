@@ -4,13 +4,19 @@ set -euo pipefail
 # Run with the behavior environment already activated.
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
-GPU_IDS=(0 1)
-WORKERS_PER_GPU=1
+GPU_IDS=(0 1 2 3)
+WORKERS_PER_GPU=2
 CONFIGS=(
+    "$REPO/memory_bench/configs/mb000_retrieve_bottle_of_milk.yaml"
+    "$REPO/memory_bench/configs/mb001_return_book_to_original_bookcase.yaml"
     "$REPO/memory_bench/configs/mb002_place_reading_lamp_by_previous_state.yaml"
+    "$REPO/memory_bench/configs/mb003_place_radio_by_previous_state.yaml"
+    "$REPO/memory_bench/configs/mb004_put_away_mug_and_tissue_box.yaml"
+    "$REPO/memory_bench/configs/mb005_return_bowl_and_cutting_board.yaml"
+    "$REPO/memory_bench/configs/mb006_place_gaming_controller_on_original_nightstand.yaml"
     "$REPO/memory_bench/configs/mb007_retrieve_relocated_meat_jar.yaml"
 )
-OUTPUT_ROOT="$REPO/outputs/memory_bench_1116"
+OUTPUT_ROOT="$REPO/outputs/memory_bench_exercise"
 
 cd "$REPO"
 export PYTHONPATH="$PWD"
@@ -31,9 +37,10 @@ for source in "${CONFIGS[@]}"; do
     fi
     mkdir -p "$session_root" "$report_root"
     sed \
+        -e "s|^  omnigibson_data_root:.*|  omnigibson_data_root: $REPO/datasets|" \
         -e "s|^  output_root:.*|  output_root: $OUTPUT_ROOT|" \
         -e '/^instance_sampling:/,/^[^[:space:]]/{
-            s/^  count:.*/  count: 5/
+            s/^  count:.*/  count: 30/
             s/^  seed:.*/  seed: 42/
         }' \
         "$source" > "$session_root/config.yaml"
