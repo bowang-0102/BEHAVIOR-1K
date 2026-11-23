@@ -7,14 +7,14 @@ REPO=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
 
 # 从此目录读取已拼接的 episode，渲染结果写入 replay_shards/<会话 ID>/<episode>/。
 OUTPUT_ROOT=${OUTPUT_ROOT:-"$REPO/outputs/memory_bench_mb001_final"}
-# 会话 ID，对应 sessions/ 下的目录名。相机和深度沿用该会话的 export 配置。
+# 会话 ID，对应 sessions/ 下的目录名。回放只渲染 RGB，并保留机器人状态。
 SESSION_ID=${SESSION_ID:-mb001_return_book_to_original_bookcase}
 # 起始实例编号（含），从 1 开始。
-FIRST_INSTANCE=${FIRST_INSTANCE:-1}
+FIRST_INSTANCE=${FIRST_INSTANCE:-82}
 # 结束实例编号（含）。
-LAST_INSTANCE=${LAST_INSTANCE:-80}
+LAST_INSTANCE=${LAST_INSTANCE:-125}
 # 物理 GPU 编号。每张卡只启动一个 worker，一次回放一个实例。
-GPUS=(0 1 2 3 4 5 6 7)
+GPUS=(1 4)
 # 相邻 GPU 启动的间隔（秒），设为 0 可同时启动。
 START_DELAY=${START_DELAY:-5}
 
@@ -92,12 +92,16 @@ worker() {
             status='SKIP: no composed episode'
         else
             printf '[START] replay on GPU %s, instance %s\n' "$gpu" "$instance" | tee -a -- "$BATCH_LOG"
+            # 只渲染rgb，不渲染depth
             setsid python -m memory_bench.episodes.replay_episodes "$work/config.yaml" \
-                --instance-id "$instance" >> "$log" 2>&1 &
+                --instance-id "$instance" --rgb >> "$log" 2>&1 &
             child_pid=$!
             if wait "$child_pid" && [[ -f "$dataset/complete.json" && -f "$dataset/annotations/$episode.json" ]]; then
                 mv -T -- "$dataset" "$SHARD_DIR/$episode"
-                status=DONE
+
+                # 【回放后清理】结果保存成功后，删除本条 episode 的源 HDF5 文件。
+                # rm -- "$OUTPUT_ROOT/episodes/$SESSION_ID/$episode.hdf5"
+                # status='DONE: removed source HDF5'
             else
                 status="FAILED: see $log"
                 failed=1

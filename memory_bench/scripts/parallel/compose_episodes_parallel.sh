@@ -13,9 +13,9 @@ SESSION_ID=${SESSION_ID:-mb001_return_book_to_original_bookcase}
 
 # 拼接范围（含首尾），多机运行时可以在启动命令前分别设置这两个变量。
 # 起始实例编号，从 1 开始。
-FIRST_INSTANCE=${FIRST_INSTANCE:-1}
+FIRST_INSTANCE=${FIRST_INSTANCE:-81}
 # 结束实例编号，例如两台机器可分别处理 1–40 和 41–80。
-LAST_INSTANCE=${LAST_INSTANCE:-80}
+LAST_INSTANCE=${LAST_INSTANCE:-125}
 
 # GPU 与并发
 # 解码序列化录制时 OmniGibson 使用的物理 GPU 编号，多张卡用空格分隔，例如 GPUS=(0 1)。
@@ -129,4 +129,23 @@ for pid in "${pids[@]}"; do
         failed=1
     fi
 done
+
+composed=()
+skipped=()
+unfinished=()
+for ((id = FIRST_INSTANCE; id <= LAST_INSTANCE; id++)); do
+    if grep -Fxq "[DONE] instance $id" "$BATCH_LOG"; then
+        composed+=("$id")
+    elif grep -Fxq "[SKIP: no recipe] instance $id" "$BATCH_LOG"; then
+        skipped+=("$id")
+    else
+        unfinished+=("$id")
+        failed=1
+    fi
+done
+{
+    printf 'Composed (%d): %s\n' "${#composed[@]}" "${composed[*]}"
+    printf 'No recipe (%d): %s\n' "${#skipped[@]}" "${skipped[*]}"
+    printf 'Failed or unfinished (%d): %s\n' "${#unfinished[@]}" "${unfinished[*]}"
+} | tee -a -- "$BATCH_LOG"
 exit "$failed"

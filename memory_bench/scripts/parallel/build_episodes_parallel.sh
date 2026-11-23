@@ -15,11 +15,11 @@ SESSION_ID="mb001_return_book_to_original_bookcase"
 # 起始实例编号（含），实例从 1 开始编号。
 FIRST_INSTANCE=1
 # 结束实例编号（含）。
-LAST_INSTANCE=80
+LAST_INSTANCE=125
 
 # GPU 与并发
-# 参与构建的物理 GPU 编号，多张卡用空格分隔，例如 GPUS=(0 1)。
-GPUS=(1)
+# 参与构建的物理 GPU 编号，多张卡用空格分隔，例如 GPUS=(0 1)。 多卡可能会出bug
+GPUS=(0)
 # 每张卡最多同时运行的 worker 数，每个 worker 一次构建一个实例。
 WORKERS_PER_GPU=4
 # 相邻两个 worker 的启动间隔（秒），按 GPU 列表轮流启动。设为 0 可连续启动。
