@@ -14,7 +14,7 @@ FIRST_INSTANCE=${FIRST_INSTANCE:-82}
 # 结束实例编号（含）。
 LAST_INSTANCE=${LAST_INSTANCE:-125}
 # 物理 GPU 编号。每张卡只启动一个 worker，一次回放一个实例。
-GPUS=(1 4)
+GPUS=(0 1 2 3)
 # 相邻 GPU 启动的间隔（秒），设为 0 可同时启动。
 START_DELAY=${START_DELAY:-5}
 
@@ -98,10 +98,10 @@ worker() {
             child_pid=$!
             if wait "$child_pid" && [[ -f "$dataset/complete.json" && -f "$dataset/annotations/$episode.json" ]]; then
                 mv -T -- "$dataset" "$SHARD_DIR/$episode"
+                status='DONE'
 
                 # 【回放后清理】结果保存成功后，删除本条 episode 的源 HDF5 文件。
                 # rm -- "$OUTPUT_ROOT/episodes/$SESSION_ID/$episode.hdf5"
-                # status='DONE: removed source HDF5'
             else
                 status="FAILED: see $log"
                 failed=1
