@@ -45,15 +45,19 @@ def crop_session_scene(session, scene, required_names):
     # Visual dependencies can include unused instances of the same room type.
     navigation_rooms.update(room for room in rooms if room.rsplit("_", 1)[0] == "corridor")
 
-    # Doors follow room filtering; shared building structures remain intact.
     structure_categories = STRUCTURE_CATEGORIES - GROUND_CATEGORIES
     retained = {
-        name for name, initializer in initializers.items()
-        if name in required_names
-        or not object_rooms[name]
-        or object_rooms[name] & rooms
-        or initializer["args"].get("category") in structure_categories
+        name for name, assigned_rooms in object_rooms.items()
+        if name in required_names or not assigned_rooms or assigned_rooms & rooms
     }
+    for name, initializer in initializers.items():
+        args = initializer["args"]
+        category = args.get("category")
+        # The single-floor house labels its freestanding garden louvers as walls.
+        if session.scene_model == "house_single_floor" and category == "walls" and args.get("model") == "wjlqlb":
+            continue
+        if category in structure_categories:
+            retained.add(name)
     cropped = deepcopy(scene)
     cropped["objects_info"]["init_info"] = {
         name: value for name, value in cropped["objects_info"]["init_info"].items() if name in retained
