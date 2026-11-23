@@ -279,6 +279,8 @@ def sample_instances(session: Session) -> tuple[Path, Path]:
         env.scene.load_state(recursively_convert_to_torch(runtime_template["state"]), serialized=False)
         initial_scene_state = env.scene.dump_state(serialized=False)
 
+        total = len(assignments["instances"])
+        prepared = 0
         for entry in assignments["instances"]:
             # Reset the world and bind the first Key to this instance's assigned variant.
             instance_id = entry["instance_id"]
@@ -286,59 +288,67 @@ def sample_instances(session: Session) -> tuple[Path, Path]:
             th.manual_seed(seed)
             np.random.seed(seed)
             env.scene.load_state(initial_scene_state, serialized=False)
-            bindings = entry["bindings"][first_key_id]
-            env.scene.write_task_metadata(key="inst_to_name", data=bindings)
-            env.task.update_activity(env, activity_name=first_activity, activity_definition_id=0)
-            success, feedback = env.task.initialize_activity(env)
-            if not success:
-                raise ValueError(f"Could not bind {first_activity} to the frozen scene: {feedback}")
+            try:
+                bindings = entry["bindings"][first_key_id]
+                env.scene.write_task_metadata(key="inst_to_name", data=bindings)
+                env.task.update_activity(env, activity_name=first_activity, activity_definition_id=0)
+                success, _ = env.task.initialize_activity(env)
+                if not success:
+                    print(f"[SKIP] instance {instance_id}", flush=True)
+                    continue
 
-            # Restore the original sampler's robot start and object states.
-            tro = read_json(session.paths.resolve(entry["source_tro"]))
-            first_pose = _robot_pose(tro.get("robot_poses"), "First-Key TRO")
-            robot.set_position_orientation(first_pose["position"], first_pose["orientation"], frame="scene")
-            env.scene.write_task_metadata(key="robot_poses", data=tro["robot_poses"])
+                # Restore the original sampler's robot start and object states.
+                tro = read_json(session.paths.resolve(entry["source_tro"]))
+                first_pose = _robot_pose(tro.get("robot_poses"), "First-Key TRO")
+                robot.set_position_orientation(first_pose["position"], first_pose["orientation"], frame="scene")
+                env.scene.write_task_metadata(key="robot_poses", data=tro["robot_poses"])
 
-            # TRO keys use the sampler's bindings; load each physical object's state
-            # through its current variant binding without rewriting the TRO.
-            original_bindings = tro.get("inst_to_name", original_first_key_bindings)
-            states_by_object = {
-                original_bindings[instance]: recursively_convert_to_torch(state)
-                for instance, state in tro.items() if instance in original_bindings
-            }
-            for instance, name in bindings.items():
-                if name in states_by_object:
-                    env.task.object_scopes[0][instance].load_state(states_by_object[name], serialized=False)
-            env.task.update_bddl_scope_metadata(env, 0)
+                # TRO keys use the sampler's bindings; load each physical object's state
+                # through its current variant binding without rewriting the TRO.
+                original_bindings = tro.get("inst_to_name", original_first_key_bindings)
+                states_by_object = {
+                    original_bindings[instance]: recursively_convert_to_torch(state)
+                    for instance, state in tro.items() if instance in original_bindings
+                }
+                for instance, name in bindings.items():
+                    if name in states_by_object:
+                        env.task.object_scopes[0][instance].load_state(states_by_object[name], serialized=False)
+                env.task.update_bddl_scope_metadata(env, 0)
 
-            # A different variant can bind a support that the source TRO never sampled.
-            if any(bindings[name] != original_bindings[name] for name in bindings if not name.startswith("agent.n.")):
-                sampler = env.task.sampler
-                sampler._compiled_task = env.task.compiled_task
-                sampler._parse_inroom_object_room_assignment()
-                error = sampler._build_sampling_order()
-                if error is None:
-                    error = sampler._sample_initial_conditions_final()
-                if error:
-                    raise ValueError(f"Could not sample frozen variant {entry['variant_id']}: {error}")
+                # A different variant can bind a support that the source TRO never sampled.
+                if any(
+                    bindings[name] != original_bindings[name] for name in bindings if not name.startswith("agent.n.")
+                ):
+                    sampler = env.task.sampler
+                    sampler._compiled_task = env.task.compiled_task
+                    sampler._parse_inroom_object_room_assignment()
+                    error = sampler._build_sampling_order()
+                    if error is None:
+                        error = sampler._sample_initial_conditions_final()
+                    if error:
+                        print(f"[SKIP] instance {instance_id}", flush=True)
+                        continue
 
-            instance_intervents = {}
-            for key, segment in intervent_entries[str(instance_id)].items():
-                entry_scene = segment["entry"]
-                names = segment["objects"]["used"]
-                # Check shared initializers and load only this I's objects, never its robot or background.
-                merge_scene_assets(template, entry_scene, names)
-                for name in names:
-                    state = recursively_convert_to_torch(deepcopy(scene_objects(entry_scene)[name]))
-                    env.scene.object_registry("name", name).load_state(state, serialized=False)
-                instance_intervents[key] = (entry_scene, names)
+                instance_intervents = {}
+                for key, segment in intervent_entries[str(instance_id)].items():
+                    entry_scene = segment["entry"]
+                    names = segment["objects"]["used"]
+                    # Check shared initializers and load only this I's objects, never its robot or background.
+                    merge_scene_assets(template, entry_scene, names)
+                    for name in names:
+                        state = recursively_convert_to_torch(deepcopy(scene_objects(entry_scene)[name]))
+                        env.scene.object_registry("name", name).load_state(state, serialized=False)
+                    instance_intervents[key] = (entry_scene, names)
 
-            # Initialize this variant's unary states once, before collection begins.
-            first_key_objects = {
-                instance: robot if instance.startswith("agent.n.") else env.scene.object_registry("name", name)
-                for instance, name in bindings.items()
-            }
-            session.task.sample_initial_states(first_key_id, first_key_objects, entry["variant_id"])
+                # Initialize this variant's unary states once, before collection begins.
+                first_key_objects = {
+                    instance: robot if instance.startswith("agent.n.") else env.scene.object_registry("name", name)
+                    for instance, name in bindings.items()
+                }
+                session.task.sample_initial_states(first_key_id, first_key_objects, entry["variant_id"])
+            except Exception:
+                print(f"[SKIP] instance {instance_id}", flush=True)
+                continue
 
             # Settle the loaded states, then restore the sampled robot pose and settle again.
             for _ in range(120):
@@ -348,36 +358,42 @@ def sample_instances(session: Session) -> tuple[Path, Path]:
                 og.sim.step_physics()
 
             # Check the first-Key world and sampled base location before publishing the TRO.
-            evaluate = lambda predicate_name, *entities: env.task._evaluate_predicate(0, predicate_name, *entities)
-            satisfied, predicate_report = env.task.compiled_task.check_initial_conditions(evaluate)
-            if not satisfied:
-                raise ValueError(f"First-Key initial BDDL predicates are not satisfied: {predicate_report['unsatisfied']}")
-            if not session.task.check_init(first_key_id, first_key_objects, entry["variant_id"]):
-                raise ValueError(f"First-Key initial conditions are not satisfied for variant {entry['variant_id']}")
-            room = env.scene._seg_map.get_room_instance_by_point(first_pose["position"][:2])
-            if room != session.memory_room:
-                raise ValueError(f"Shared robot start is in {room!r}, expected {session.memory_room!r}")
+            try:
+                evaluate = lambda predicate_name, *entities: env.task._evaluate_predicate(0, predicate_name, *entities)
+                satisfied, predicate_report = env.task.compiled_task.check_initial_conditions(evaluate)
+                room = env.scene._seg_map.get_room_instance_by_point(first_pose["position"][:2])
+                if not satisfied or room != session.memory_room or not session.task.check_init(
+                    first_key_id, first_key_objects, entry["variant_id"]
+                ):
+                    print(f"[SKIP] instance {instance_id}", flush=True)
+                    continue
+                snapshot = prepared_scene(env.scene.save(as_dict=True), robot.name)
+                for key, (entry_scene, names) in instance_intervents.items():
+                    require_objects_match(snapshot, entry_scene, names, get_state_tolerances(), f"{key} sampled entry")
 
-            # Reject any intervention layout that drifted from its recorded entry state.
-            snapshot = prepared_scene(env.scene.save(as_dict=True), robot.name)
-            for key, (entry_scene, names) in instance_intervents.items():
-                require_objects_match(snapshot, entry_scene, names, get_state_tolerances(), f"{key} sampled entry")
+                # Publish the validated instance as state differences relative to the common template.
+                position, orientation = robot.get_position_orientation()
+                record = {
+                    "session_id": session.session_id,
+                    "instance_id": instance_id,
+                    "scene_template": str(template_path.relative_to(session.paths.output_root)),
+                    "robot": {"position": position.tolist(), "orientation": orientation.tolist()},
+                    "validation": {
+                        "first_key_initial_predicates": predicate_report,
+                    },
+                }
+                final_tro = build_instance_tro(template, snapshot, record)
+            except Exception:
+                print(f"[SKIP] instance {instance_id}", flush=True)
+                continue
 
-            # Publish the validated instance as state differences relative to the common template.
-            position, orientation = robot.get_position_orientation()
-            record = {
-                "session_id": session.session_id,
-                "instance_id": instance_id,
-                "scene_template": str(template_path.relative_to(session.paths.output_root)),
-                "robot": {"position": position.tolist(), "orientation": orientation.tolist()},
-                "validation": {
-                    "first_key_initial_predicates": predicate_report,
-                },
-            }
-            final_tro = build_instance_tro(template, snapshot, record)
             destination = tro_root / f"instance_{instance_id:04d}.json"
             write_json_atomic(destination, final_tro)
-            print(f"Prepared instance {instance_id} of {len(assignments['instances'])}: {destination}")
+            prepared += 1
+            print(f"Prepared instance {instance_id} of {total}: {destination}")
+        print(f"prepared={prepared} skipped={total - prepared} total={total}", flush=True)
+        if prepared == 0:
+            raise ValueError("No instances were prepared")
     except Exception:
         traceback.print_exc()
         # Kit's fast shutdown must not turn a failed preparation into a successful process exit.

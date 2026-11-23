@@ -10,6 +10,13 @@ from memory_bench.utils.recording.reader import compatible_interfaces, inspect_s
 from memory_bench.utils.scene.state import merge_scene_assets, read_json, write_json_atomic
 
 
+SCREENED_SOURCES = {
+    ("mb000_retrieve_bottle_of_milk", 22): "task22_navigation_sources.json",
+    ("mb003_place_radio_by_previous_state", 22): "task22_navigation_sources.json",
+    ("mb003_place_radio_by_previous_state", 34): "task34_stable_poster_sources.json",
+}
+
+
 def scan_sources(session):
     """Inventory I recordings by activity, scene, room and basic recording schema."""
     inventory_path = session.paths.session_dir / "source_inventory.json"
@@ -62,12 +69,10 @@ def prepare_intervents(session, inventory):
     candidates_by_key, occupied = {}, set(protected)
     for key, task in inventory["tasks"].items():
         candidates = task["candidates"]
-        if (
-            session.session_id in ("mb000_retrieve_bottle_of_milk", "mb003_place_radio_by_previous_state")
-            and session.segments[key]["source"]["task_id"] == 22
-        ):
-            # Use the recordings that passed the task-22 navigation screening.
-            accepted = read_json(Path(__file__).resolve().parents[1] / "tools/task22_navigation_sources.json")
+        task_id = session.segments[key].get("source", {}).get("task_id")
+        source_list = SCREENED_SOURCES.get((session.session_id, task_id))
+        if source_list:
+            accepted = read_json(Path(__file__).resolve().parents[1] / "tools" / source_list)
             candidates = [
                 candidate for candidate in candidates
                 if accepted.get(Path(candidate["hdf5"]).name) == candidate["demo"]

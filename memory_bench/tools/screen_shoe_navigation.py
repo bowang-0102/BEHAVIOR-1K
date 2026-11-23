@@ -20,11 +20,13 @@ from memory_bench.session import Session
 from memory_bench.utils.navigation.navigation_map import erode_footprint, rasterize_mesh_bounds
 
 
-def recorded_root(row, name):
+def recorded_root(row, name, *, allow_missing=False):
     """Read a rigid root from the recorded registry's UUID-prefixed state layout."""
     # Match OmniGibson get_uuid(name); this is an object identifier, not a file hash.
     uuid = np.float32(int(md5(name.encode()).hexdigest(), 16) % 10**8)
     matches = np.flatnonzero(row == uuid)
+    if allow_missing and not len(matches):
+        return None  # Sparse frames omit objects whose last state still applies.
     if len(matches) != 1:
         raise ValueError(f"Expected one recorded state for {name}, found {len(matches)}")
     start = int(matches[0]) + 1

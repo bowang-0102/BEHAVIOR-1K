@@ -1347,7 +1347,11 @@ def test_preparation_samples_interventions_without_replacement_each_round(collec
     assert prepare_intervents(session, inventory) != assigned
 
 
-def test_preparation_uses_screened_task22_sources(collected_episode):
+@pytest.mark.parametrize("session_id, task_id, source_list", [
+    ("mb000_retrieve_bottle_of_milk", 22, "task22_navigation_sources.json"),
+    ("mb003_place_radio_by_previous_state", 34, "task34_stable_poster_sources.json"),
+])
+def test_preparation_uses_screened_sources(collected_episode, session_id, task_id, source_list):
     session, _, _, _, inventory_path = collected_episode
     root = session.paths.session_dir
     (root / "intervent_assignments.json").unlink()
@@ -1357,13 +1361,13 @@ def test_preparation_uses_screened_task22_sources(collected_episode):
     variants_path.write_text(json.dumps(variants))
 
     inventory = read_json(inventory_path)
-    session.config["session_id"] = inventory["session_id"] = "mb000_retrieve_bottle_of_milk"
+    session.config["session_id"] = inventory["session_id"] = session_id
     session.segments["intervent_1"]["source"] = {"task_id": 0}
-    session.segments["intervent_2"]["source"] = {"task_id": 22}
+    session.segments["intervent_2"]["source"] = {"task_id": task_id}
     candidates = inventory["tasks"]["intervent_2"]["candidates"]
     candidate = candidates[0]
     source = session.paths.resolve(candidate["hdf5"])
-    accepted = read_json(Path(__file__).resolve().parents[2] / "tools/task22_navigation_sources.json")
+    accepted = read_json(Path(__file__).resolve().parents[2] / "tools" / source_list)
     selected = source.with_name(next(name for name, demo in accepted.items() if demo == candidate["demo"]))
     selected.write_bytes(source.read_bytes())
     candidates.append({**candidate, "hdf5": str(selected)})
