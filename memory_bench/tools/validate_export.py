@@ -11,16 +11,29 @@ from memory_bench.utils.scene.state import read_json, write_json_atomic
 
 
 def load_task_annotations(session, dataset_root):
-    directory = Path(dataset_root) / "annotations" / f"task-{session.task_index:04d}"
+    source_map = Path(dataset_root) / "meta/source_episodes.json"
+    records = read_json(source_map) if source_map.is_file() else None
+    index = 0 if records is not None else session.task_index
+    directory = Path(dataset_root) / "annotations" / f"task-{index:04d}"
     annotations = {}
     for path in sorted(directory.glob("episode_*.json")):
         annotation = read_json(path)
         if path.stem != f"episode_{annotation['episode_index']:08d}":
             raise ValueError(f"Annotation filename differs from its global episode index: {path}")
+        if records is not None:
+            episode_index = annotation["episode_index"]
+            if not 0 <= episode_index < len(records) or records[episode_index]["episode_index"] != episode_index:
+                raise ValueError(f"Missing source record for packed annotation: {path}")
+            record = records[episode_index]
+            for key in ("episode_id", "instance_id"):
+                if annotation.setdefault(key, record[key]) != record[key]:
+                    raise ValueError(f"Annotation {key} differs from its source record: {path}")
         source_id = annotation["episode_id"]
         if source_id in annotations:
             raise ValueError(f"Duplicate source episode annotation: {source_id}")
         annotations[source_id] = annotation
+    if records is not None and len(annotations) != len(records):
+        raise ValueError("Packed annotation count differs from the single-task source episode list")
     return annotations
 
 
@@ -36,7 +49,15 @@ def readback(session, recipes, dataset_root, *, episodes=None):
         raise ValueError("Selected episode indices differ from annotations")
     dataset = LeRobotDataset("memory-bench", root=dataset_root, episodes=episode_indices)
     metadata = read_json(dataset_root / "meta" / "omnigibson.json")
-    if not metadata["omnigibson_git_hash"]:
+    source_map = dataset_root / "meta/source_episodes.json"
+    task_index = session.task_index
+    if source_map.is_file():
+        records = read_json(source_map)
+        revisions = sorted({r["omnigibson_git_hash"] for r in records})
+        if revisions != (metadata.get("omnigibson_git_hashes") or [metadata["omnigibson_git_hash"]]):
+            raise ValueError("Export revisions differ from source episodes")
+        task_index = 0
+    elif not metadata["omnigibson_git_hash"]:
         raise ValueError("Export is missing the OmniGibson git hash")
     expected = sum(recipe["output"]["total_frames"] for recipe in recipes)
     if len(dataset) != expected or dataset.num_episodes != len(recipes):
@@ -51,7 +72,7 @@ def readback(session, recipes, dataset_root, *, episodes=None):
     for recipe, annotation in selected:
         episode_index = annotation["episode_index"]
         validate_annotations(annotation)
-        expected_annotation = {**episode_annotations(recipe, episode_index), "task_index": session.task_index}
+        expected_annotation = {**episode_annotations(recipe, episode_index), "task_index": task_index}
         if annotation != expected_annotation:
             raise ValueError("Exported annotations differ from the recipe")
         if annotation["task"] != session.task.query_instruction:
@@ -92,7 +113,7 @@ def readback(session, recipes, dataset_root, *, episodes=None):
                 sample = dataset[cursor]
                 if int(sample["episode_index"]) != episode_index:
                     raise ValueError("Episode indices are not aligned")
-                if int(sample["task_index"]) != session.task_index:
+                if int(sample["task_index"]) != task_index:
                     raise ValueError("Frame task index differs from its MB task")
                 if not np.allclose(sample["action"].numpy(), group["action"][frame], atol=1e-6, rtol=0):
                     raise ValueError(f"Action mismatch at exported frame {cursor}")

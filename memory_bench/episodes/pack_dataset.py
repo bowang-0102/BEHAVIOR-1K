@@ -101,6 +101,13 @@ def pack_dataset(source_root, dataset_root, *, overwrite=False, manifest=None):
             grouped.setdefault(Path(root).resolve(), set()).add(episode_id)
         for root, episode_ids in sorted(grouped.items(), key=lambda item: sorted(item[1])):
             shard_inputs.append((task_index, task, root, episode_ids))
+    if not shard_inputs:
+        raise ValueError(f"No completed registered replay shards in {source_root / 'lerobot_shards'}")
+    return pack_shards(tasks, shard_inputs, destination, overwrite=overwrite)
+
+
+def pack_shards(tasks, shard_inputs, destination, *, overwrite=False, source_episodes=None):
+    """Merge the specified completed shards using the supplied output task ordering."""
     for _, _, root, _ in shard_inputs:
         if root.resolve().is_relative_to(destination.resolve()) or destination.resolve().is_relative_to(root.resolve()):
             raise ValueError(f"Dataset destination overlaps replay sources: {destination}")
@@ -154,11 +161,13 @@ def pack_dataset(source_root, dataset_root, *, overwrite=False, manifest=None):
                 raise ValueError(f"Shard fps or robot_type differs: {root}")
             if not features_equal_for_merge(first["info"]["features"], info["features"]):
                 raise ValueError(f"Shard feature schemas differ: {root}")
-            if omni != first["omni"]:
+            comparable = dict(omni)
+            if source_episodes is not None:
+                # The single-task release records the verified revision of every input episode.
+                comparable["omnigibson_git_hash"] = first["omni"]["omnigibson_git_hash"]
+            if comparable != first["omni"]:
                 raise ValueError(f"Shard camera intrinsics or simulator revision differs: {root}")
         sources.append(dict(root=root, info=info, annotations=annotations, omni=omni, task_index=task_index))
-    if not sources:
-        raise ValueError(f"No completed registered replay shards in {source_root / 'lerobot_shards'}")
 
     info = deepcopy(sources[0]["info"])
     video_keys = [key for key, feature in info["features"].items() if feature["dtype"] == "video"]
@@ -294,6 +303,8 @@ def pack_dataset(source_root, dataset_root, *, overwrite=False, manifest=None):
                         for statistic, values in statistics.items():
                             row[f"stats/{key}/{statistic}"] = np.asarray(values).tolist()
                     annotation.update(episode_index=row["episode_index"], task_index=task_index)
+                    if source_episodes is not None:
+                        del annotation["episode_id"], annotation["instance_id"]
                     annotation_path = (
                         build / "annotations" / f"task-{task_index:04d}" / f"episode_{row['episode_index']:08d}.json"
                     )
@@ -310,16 +321,30 @@ def pack_dataset(source_root, dataset_root, *, overwrite=False, manifest=None):
         info.update(
             total_episodes=episode_offset,
             total_frames=frame_offset,
-            total_tasks=8,
+            total_tasks=len(tasks),
             splits={"train": f"0:{episode_offset}"},
             data_path=data_path,
             video_path=video_path if video_keys else None,
         )
         (build / "meta/info.json").write_text(json.dumps(info, indent=2) + "\n")
-        (build / "meta/omnigibson.json").write_text(json.dumps(sources[0]["omni"], indent=2) + "\n")
+        omni = dict(sources[0]["omni"])
+        if source_episodes is not None:
+            actual = [
+                (a["episode_id"], s["omni"]["omnigibson_git_hash"])
+                for s in sources for a in sorted(s["annotations"].values(), key=lambda a: a["episode_index"])
+            ]
+            expected = [(r["episode_id"], r["omnigibson_git_hash"]) for r in source_episodes]
+            if actual != expected:
+                raise ValueError("Packed episode order or simulator revisions differ from the source list")
+            revisions = sorted({revision for _, revision in actual})
+            if len(revisions) > 1:
+                omni["omnigibson_git_hash"] = None
+                omni["omnigibson_git_hashes"] = revisions
+            (build / "meta/source_episodes.json").write_text(json.dumps(source_episodes, indent=2) + "\n")
+        (build / "meta/omnigibson.json").write_text(json.dumps(omni, indent=2) + "\n")
         write_tasks(
             pd.DataFrame(
-                {"task_index": range(8)}, index=pd.Index([task.query_instruction for task in tasks], name="task")
+                {"task_index": range(len(tasks))}, index=pd.Index([task.query_instruction for task in tasks], name="task")
             ),
             build,
         )

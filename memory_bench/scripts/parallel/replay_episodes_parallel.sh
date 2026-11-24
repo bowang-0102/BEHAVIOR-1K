@@ -12,11 +12,11 @@ SESSION_ID=${SESSION_ID:-mb001_return_book_to_original_bookcase}
 # 起始实例编号（含），从 1 开始。
 FIRST_INSTANCE=${FIRST_INSTANCE:-82}
 # 结束实例编号（含）。
-LAST_INSTANCE=${LAST_INSTANCE:-125}
+LAST_INSTANCE=${LAST_INSTANCE:-150}
 # 物理 GPU 编号。每张卡只启动一个 worker，一次回放一个实例。
 GPUS=(0 1 2 3)
 # 相邻 GPU 启动的间隔（秒），设为 0 可同时启动。
-START_DELAY=${START_DELAY:-5}
+START_DELAY=${START_DELAY:-60}
 
 OUTPUT_ROOT=$(cd -- "$OUTPUT_ROOT" && pwd)
 SOURCE_CONFIG="$OUTPUT_ROOT/sessions/$SESSION_ID/config.yaml"
