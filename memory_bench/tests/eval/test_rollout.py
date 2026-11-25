@@ -1,0 +1,357 @@
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import numpy as np
+import pytest
+
+from memory_bench.eval import evaluator
+from memory_bench.eval.dataset import EvaluationDataset, EvaluationEpisode
+from memory_bench.eval.evaluator import EvalConfig
+from memory_bench.eval.utils.eval_utils import ACTION_DIM, CAMERA_IMAGE_SIZES
+from memory_bench.eval.utils.history_utils import TaskHistory
+from memory_bench.utils.scene.state import read_json, write_json_atomic
+
+
+def _dummy_obs(seed_val: float = 0.0) -> dict[str, np.ndarray]:
+    obs = {"observation.state": np.full((61,), seed_val, dtype=np.float32)}
+    for cam, size in CAMERA_IMAGE_SIZES.items():
+        obs[f"observation.rgb.{cam}"] = np.zeros((size, size, 3), dtype=np.uint8)
+    return obs
+
+
+def _fake_snapshot(obj_model: str = "book_a") -> dict:
+    return {
+        "robot": {"name": "robot_r1"},
+        "objects_info": {
+            "init_info": {
+                "robot_r1": {"args": {"model": "r1pro", "action_normalize": False}},
+                "book_1": {"args": {"category": "book", "model": obj_model, "scale": [1.0, 1.0, 1.0], "fixed_base": False}},
+            }
+        },
+    }
+
+
+class _FakeMetric:
+    def __init__(self, payload: dict):
+        self.payload = payload
+        self.reset_calls = 0
+        self.step_calls = 0
+
+    def reset(self):
+        self.reset_calls += 1
+
+    def step(self, **kwargs):
+        self.step_calls += 1
+
+    def aggregate(self):
+        return dict(self.payload)
+
+
+def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeypatch):
+    from memory_bench.eval import eval as eval_cli
+
+    monkeypatch.chdir(tmp_path)
+    metadata = tmp_path / "outputs/datasets/memory_bench_task_instances/metadata"
+    metadata.mkdir(parents=True)
+    episodes = []
+    histories = {}
+    policy_root = tmp_path / "policy"
+    policy_root.mkdir()
+    for i in [104, 100, 120]:
+        episode_id = f"episode_{i:08d}"
+        filename = f"{episode_id}.bin"
+        (policy_root / filename).touch()
+        episodes.append(
+            {
+                "episode_id": episode_id,
+                "episode_index": i,
+                "query_start_frame": 1,
+                "query_start_scene_file": filename,
+                "variant_id": "B",
+                "segment_order": ["key_1", "query"],
+            }
+        )
+        histories[episode_id] = {
+            "num_frames": 1,
+            "fps": 30,
+            "observations": filename,
+            "videos": {k: {"path": filename} for k in CAMERA_IMAGE_SIZES},
+        }
+    rows = []
+    for index, name in enumerate(["task_a", "task_b"]):
+        rows.append({"task_index": index, "task_name": name, "task": name, "max_steps": 3 + index})
+        records = episodes[:1] if name == "task_a" else episodes
+        write_json_atomic(metadata / name / "test_episodes.json", {"task_name": name, "instances": records})
+        state_file = f"{name}.parquet"
+        (policy_root / state_file).touch()
+        write_json_atomic(
+            metadata / name / "task_history.json",
+            {
+                "episodes": {
+                    row["episode_id"]: {**histories[row["episode_id"]], "observations": state_file}
+                    for row in records
+                }
+            },
+        )
+    (metadata / "task.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    for row in rows:
+        name = row["task_name"]
+        dataset = EvaluationDataset.load(name, task_instances_root=metadata.parent)
+        assert (dataset.instruction, dataset.max_steps) == (row["task"], row["max_steps"])
+        episode = dataset.episodes[0]
+        assert episode.query_start_scene_file == metadata.parent / episodes[0]["query_start_scene_file"]
+        for ep in dataset.episodes:
+            history = TaskHistory(policy_root, ep.history)
+            assert history.states == policy_root / f"{name}.parquet"
+            assert history.videos == {camera: policy_root / f"{ep.episode_id}.bin" for camera in CAMERA_IMAGE_SIZES}
+
+    runs = []
+
+    def capture_run(self):
+        runs.append((self.dataset, self.config))
+        return True
+
+    monkeypatch.setattr(eval_cli.Evaluator, "run", capture_run)
+    argv = ["run", "--task-name", "task_b", "--policy", "local"]
+    for selection, expected in [
+        ([], None),
+        (["--instance-indices", "1", "--max-steps", "2", "--num-envs", "2", "--write-video"], [1]),
+        (["--instance-indices", "2", "0"], [2, 0]),
+    ]:
+        monkeypatch.setattr(sys, "argv", argv + selection)
+        eval_cli.main()
+        dataset, config = runs[-1]
+        assert dataset.root == metadata.parent
+        assert dataset.max_steps == (2 if "--max-steps" in selection else 4)
+        assert config.instance_indices == expected
+        assert config.num_envs == (2 if "--num-envs" in selection else 1)
+        assert config.write_video == ("--write-video" in selection)
+        assert [episode.episode_id for episode in dataset.episodes] == [record["episode_id"] for record in episodes]
+
+    for invalid in [["-1"], ["3"], ["1", "1"]]:
+        monkeypatch.setattr(sys, "argv", argv + ["--instance-indices", *invalid])
+        with pytest.raises(SystemExit) as exc:
+            eval_cli.main()
+        assert exc.value.code == 2
+    assert len(runs) == 3
+
+    for limit in (0, -1):
+        with pytest.raises(ValueError, match="max_steps must be a positive integer"):
+            EvaluationDataset.load("task_b", metadata.parent, max_steps=limit)
+    assert EvaluationDataset.load("task_b", metadata.parent, max_steps=10).max_steps == 10
+
+
+def test_batched_rollout_handles_staggered_completion_metrics_and_video(tmp_path, monkeypatch):
+    monkeypatch.setattr(evaluator, "seed_everything", lambda seed: seed)
+    ep0 = EvaluationEpisode("episode_00000100", "A", 1, tmp_path / "q0.json", {"observations": "ep0.parquet"})
+    ep1 = EvaluationEpisode("episode_00000101", "B", 1, tmp_path / "q1.json", {"observations": "ep1.parquet"})
+    write_json_atomic(ep0.query_start_scene_file, _fake_snapshot())
+    write_json_atomic(ep1.query_start_scene_file, _fake_snapshot())
+    dataset = EvaluationDataset("task", tmp_path, "Query", 2, [ep0, ep1])
+
+    policy = Mock()
+    policy.act.side_effect = [
+        np.ones((2, ACTION_DIM), dtype=np.float32),
+        np.full((2, ACTION_DIM), 2.0, dtype=np.float32),
+    ]
+
+    env = Mock()
+    env.num_envs = 2
+    env.restore_batch.return_value = ({0: [False, False], 1: [False, False]}, {})
+    env.initial_observations.return_value = [_dummy_obs(0.0), _dummy_obs(1.0)]
+    env.step.side_effect = [
+        [_dummy_obs(2.0), _dummy_obs(3.0)],
+        [_dummy_obs(4.0), _dummy_obs(5.0)],
+    ]
+    # Step 0: ep0 succeeds, ep1 still incomplete. Step 1: ep1 reaches step_limit with 1/2 predicates satisfied.
+    env.goal_satisfaction.side_effect = [[True, True], [False, False], [False, True]]
+    metrics_by_env = {
+        0: [_FakeMetric({"agent_distance": {"base": 1.2, "left": 0.3, "right": 0.4}})],
+        1: [_FakeMetric({"agent_distance": {"base": 2.4, "left": 0.5, "right": 0.6}})],
+    }
+    env.create_metrics.side_effect = lambda env_idx, human_stats=None: metrics_by_env[env_idx]
+
+    written_frames = []
+    fake_writers = []
+
+    def fake_create_writer(fpath, resolution, rate):
+        container = Mock()
+        stream = Mock()
+        stream.encode.return_value = []
+        fake_writers.append((fpath, resolution, rate, container, stream))
+        return container, stream
+
+    monkeypatch.setattr(evaluator, "create_video_writer", fake_create_writer)
+    monkeypatch.setattr(
+        evaluator,
+        "write_video",
+        lambda frames, video_writer, batch_size, mode: written_frames.append((frames.shape, mode, video_writer)),
+    )
+
+    config = EvalConfig(output_dir=tmp_path, num_envs=2, seed=11, write_video=True, video_fps=30)
+    video_dir = tmp_path / "videos"
+    video_dir.mkdir()
+    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([ep0, ep1], env, budget=2, video_dir=video_dir)
+
+    assert policy.reset.call_args == call(seed=11, num_envs=2)
+    assert policy.prepare_history.call_args == call([ep0.history, ep1.history])
+    assert policy.act.call_args_list[0].args[1] == "Query"
+    assert policy.act.call_args_list[1].args[1] is None
+
+    # Step 1 must zero out finished slot 0 while driving active slot 1.
+    step1_actions = env.step.call_args_list[1].args[0]
+    np.testing.assert_array_equal(step1_actions[0], np.zeros(ACTION_DIM, dtype=np.float32))
+    np.testing.assert_array_equal(step1_actions[1], np.full(ACTION_DIM, 2.0, dtype=np.float32))
+
+    assert (results[ep0.episode_id]["steps"], results[ep0.episode_id]["end_reason"], results[ep0.episode_id]["q_score"]["final"]) == (1, "success", 1.0)
+    assert (results[ep1.episode_id]["steps"], results[ep1.episode_id]["end_reason"], results[ep1.episode_id]["q_score"]["final"]) == (2, "step_limit", 0.5)
+    assert results[ep0.episode_id]["agent_distance"]["base"] == 1.2
+    assert results[ep1.episode_id]["agent_distance"]["base"] == 2.4
+    assert len(fake_writers) == 2
+    assert all(shape == (1, 448, 672, 3) and mode == "rgb" for shape, mode, _ in written_frames)
+    assert len(written_frames) == 3  # 1 frame for ep0 + 2 frames for ep1
+    assert all(container.close.called for _, _, _, container, _ in fake_writers)
+
+
+def test_invalid_action_is_an_error_before_advancing_physics(tmp_path, monkeypatch):
+    monkeypatch.setattr(evaluator, "seed_everything", lambda seed: seed)
+    episode = EvaluationEpisode("ep", "A", 1, tmp_path / "q.json", {})
+    write_json_atomic(episode.query_start_scene_file, _fake_snapshot())
+    dataset = EvaluationDataset("task", tmp_path, "Q", 1, [episode])
+
+    env = Mock()
+    env.num_envs = 1
+    env.restore_batch.return_value = ({0: [False]}, {})
+    env.initial_observations.return_value = [_dummy_obs()]
+    env.create_metrics.return_value = []
+    policy = Mock()
+    policy.act.return_value = np.full((1, ACTION_DIM), np.nan, dtype=np.float32)
+
+    config = EvalConfig(output_dir=tmp_path, num_envs=1, seed=0)
+    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([episode], env, budget=1)
+    result = results["ep"]
+
+    assert (result["status"], result["end_reason"], result["steps"]) == ("error", "act", 0)
+    assert "q_score" not in result
+    env.step.assert_not_called()
+
+
+def test_restore_failure_isolates_failed_slot_from_healthy_slot(tmp_path, monkeypatch):
+    monkeypatch.setattr(evaluator, "seed_everything", lambda seed: seed)
+    ep0 = EvaluationEpisode("ep_bad", "A", 1, tmp_path / "bad.json", {"id": 0})
+    ep1 = EvaluationEpisode("ep_ok", "B", 1, tmp_path / "ok.json", {"id": 1})
+    write_json_atomic(ep0.query_start_scene_file, _fake_snapshot())
+    write_json_atomic(ep1.query_start_scene_file, _fake_snapshot())
+    dataset = EvaluationDataset("task", tmp_path, "Q", 1, [ep0, ep1])
+
+    env = Mock()
+    env.num_envs = 2
+    env.restore_batch.return_value = ({1: [False]}, {0: ValueError("bad snapshot")})
+    env.initial_observations.return_value = [_dummy_obs(), _dummy_obs()]
+    env.step.return_value = [_dummy_obs(), _dummy_obs()]
+    env.goal_satisfaction.return_value = [True]
+    env.create_metrics.return_value = []
+    policy = Mock()
+    policy.act.return_value = np.zeros((2, ACTION_DIM), dtype=np.float32)
+
+    config = EvalConfig(output_dir=tmp_path, num_envs=2, seed=0)
+    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([ep0, ep1], env, budget=1)
+
+    assert results["ep_bad"]["status"] == "error" and results["ep_bad"]["end_reason"] == "restore"
+    assert results["ep_ok"]["status"] == "completed" and results["ep_ok"]["success"] is True
+
+
+def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
+    monkeypatch.setattr(evaluator, "seed_everything", lambda seed: seed)
+    run_dir = tmp_path / "eval_out"
+    scene_dir = tmp_path / "scenes"
+    ids = [f"episode_{n:08d}" for n in (100, 101, 102)]
+    episodes = []
+    for episode_id in ids:
+        scene_path = scene_dir / f"{episode_id}.json"
+        write_json_atomic(scene_path, _fake_snapshot())
+        episodes.append(EvaluationEpisode(episode_id, "A", 10, scene_path, {"observations": f"{episode_id}/states.parquet"}))
+
+    dataset = EvaluationDataset(
+        root=tmp_path,
+        task_name="task",
+        instruction="Q",
+        max_steps=1,
+        episodes=episodes,
+    )
+
+    def make_fake_env(task_name, num_envs=1):
+        env = Mock()
+        env.num_envs = num_envs
+        env.restore_batch.side_effect = lambda slots: ({idx: [False] for idx in slots}, {})
+        env.initial_observations.side_effect = lambda: [_dummy_obs() for _ in range(num_envs)]
+        env.step.side_effect = lambda actions: [_dummy_obs() for _ in range(num_envs)]
+        env.goal_satisfaction.return_value = [True]
+        env.create_metrics.return_value = [_FakeMetric({"agent_distance": {"base": 1.0, "left": 0.2, "right": 0.3}})]
+        return env
+
+    monkeypatch.setattr(evaluator, "MemoryEnvironment", make_fake_env)
+    policy = Mock()
+    policy.act.side_effect = [
+        np.zeros((1, ACTION_DIM), dtype=np.float32),
+        np.full((1, ACTION_DIM), np.nan, dtype=np.float32),
+        np.zeros((1, ACTION_DIM), dtype=np.float32),
+        np.zeros((1, ACTION_DIM), dtype=np.float32),
+    ]
+
+    config = EvalConfig(output_dir=run_dir, instance_indices=[1, 0], num_envs=1, seed=0)
+    runner = evaluator.Evaluator(dataset, policy, config)
+    assert not runner.run()
+    summary = read_json(run_dir / "summary.json")
+    assert (summary["completed"], summary["errors"], summary["missing"]) == (1, 1, 1)
+
+    config.instance_indices = None
+    assert runner.run()
+    assert policy.prepare_history.call_args_list == [
+        call([episodes[i].history]) for i in (1, 0, 0, 2)
+    ]
+
+    summary = read_json(run_dir / "summary.json")
+    assert summary["successes"] == 3 and summary["sr"] == 1.0
+    assert summary["mean_agent_distance"] == pytest.approx({"base": 1.0, "left": 0.2, "right": 0.3})
+    run_cfg = read_json(run_dir / "run.json")
+    assert run_cfg["max_steps"] == 1
+
+    config.seed = 1
+    with pytest.raises(ValueError, match="Run settings changed"):
+        runner.run()
+
+
+def test_wall_time_starts_after_history_and_restore(monkeypatch, tmp_path):
+    monkeypatch.setattr(evaluator, "seed_everything", lambda seed: seed)
+    elapsed = 0
+
+    def advance(seconds, value):
+        nonlocal elapsed
+        elapsed += seconds
+        return value
+
+    monkeypatch.setattr(evaluator, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    episode = EvaluationEpisode("ep", "A", 1, tmp_path / "q.json", {})
+    write_json_atomic(episode.query_start_scene_file, _fake_snapshot())
+    dataset = EvaluationDataset("task", tmp_path, "Q", 1, [episode])
+
+    env = Mock()
+    env.num_envs = 1
+    env.restore_batch.side_effect = lambda slots: advance(20, ({0: [False]}, {}))
+    env.initial_observations.return_value = [_dummy_obs()]
+    env.step.side_effect = lambda action: advance(2, [_dummy_obs()])
+    env.goal_satisfaction.return_value = [True]
+    env.create_metrics.return_value = []
+
+    policy = Mock()
+    policy.prepare_history.side_effect = lambda histories: advance(10, None)
+    policy.act.side_effect = lambda obs, instruction: advance(3, np.zeros((1, ACTION_DIM), dtype=np.float32))
+
+    config = EvalConfig(output_dir=tmp_path, num_envs=1, seed=0)
+    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([episode], env, budget=1)
+
+    assert elapsed == 35 and results["ep"]["wall_time_s"] == 5
