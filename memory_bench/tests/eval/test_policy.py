@@ -103,3 +103,26 @@ def test_websocket_server_healthz_and_protocol_helpers():
     np.testing.assert_array_equal(decoded["action"], arr)
     assert decoded["step"] == 3
 
+    arr64 = np.linspace(0.0, 1.0, ACTION_DIM, dtype=np.float64)
+    decoded64 = unpackb(packb({"action": arr64}))
+    np.testing.assert_array_equal(decoded64["action"], arr64)
+
+
+def test_websocket_client_waits_for_healthz_and_handles_string_errors(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    socket = Mock()
+    socket.recv.side_effect = [packb({}), "server crashed"]
+    connect_mock = Mock(side_effect=[ConnectionRefusedError("starting"), socket])
+    urlopen_mock = Mock(return_value=nullcontext(SimpleNamespace(status=200)))
+    monkeypatch.setattr("memory_bench.eval.utils.network_utils.connect", connect_mock)
+    monkeypatch.setattr("memory_bench.eval.utils.network_utils._NO_PROXY_OPENER.open", urlopen_mock)
+
+    policy = WebsocketPolicy("localhost", 8000, action_chunk_size=1)
+    assert connect_mock.call_count == 2
+    urlopen_mock.assert_called_once_with("http://localhost:8000/healthz", timeout=2)
+
+    with pytest.raises(RuntimeError, match="Policy reset: server crashed"):
+        policy.reset(seed=0, num_envs=1)
+

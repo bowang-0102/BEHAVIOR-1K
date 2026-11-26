@@ -6,6 +6,7 @@ import sys
 import time
 import traceback
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from signal import SIGINT, signal
@@ -40,6 +41,7 @@ class EvalConfig:
     output_dir: Path
     instance_indices: list[int] | None = None
     num_envs: int = 1
+    num_rollouts: int = 1
     seed: int = 0
     write_video: bool = False
     video_fps: int = 30
@@ -48,8 +50,22 @@ class EvalConfig:
         self.output_dir = Path(self.output_dir)
         if self.num_envs < 1:
             raise ValueError(f"num_envs must be >= 1, got {self.num_envs}")
+        if self.num_rollouts < 1:
+            raise ValueError(f"num_rollouts must be >= 1, got {self.num_rollouts}")
         if self.video_fps < 1:
             raise ValueError(f"video_fps must be >= 1, got {self.video_fps}")
+
+
+@contextmanager
+def _locked_output_dir(output_dir: Path):
+    """Briefly lock an output directory while reading/writing shared run.json or summary.json."""
+    lock_fd = os.open(output_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
 
 
 @dataclass
@@ -162,6 +178,7 @@ class Evaluator:
         run_config: dict[str, Any] = {
             "task_name": self.dataset.task_name,
             "seed": self.config.seed,
+            "num_rollouts": self.config.num_rollouts,
             "max_steps": self.dataset.max_steps,
             "instruction": self.dataset.instruction,
             "episodes": {episode.episode_id: episode.query_start_frame for episode in self.dataset.episodes},
@@ -174,12 +191,17 @@ class Evaluator:
             run_config["action_chunk_size"] = self.policy.action_chunk_size
         return run_config
 
-    def _make_base_result(self, episode: EvaluationEpisode, budget: int) -> dict[str, Any]:
+    def _result_stem(self, episode_id: str, rollout_id: int) -> str:
+        if self.config.num_rollouts == 1:
+            return episode_id
+        return f"{episode_id}_r{rollout_id}"
+
+    def _make_base_result(self, episode: EvaluationEpisode, budget: int, rollout_id: int = 0) -> dict[str, Any]:
         return {
             "task_name": self.dataset.task_name,
             "episode_id": episode.episode_id,
-            "rollout_id": 0,
-            "seed": self.config.seed,
+            "rollout_id": rollout_id,
+            "seed": self.config.seed + rollout_id,
             "max_steps": budget,
             "steps": 0,
             "wall_time_s": None,
@@ -194,13 +216,12 @@ class Evaluator:
             episodes = [episodes[index] for index in self.config.instance_indices]
 
         run_config = self._build_run_config()
+        results_dir = output_dir / "episodes"
+        video_dir = output_dir / "videos"
 
-        # One writer owns the run directory, including when resuming incomplete episodes.
+        # Lock only shared metadata setup so multiple GPUs with disjoint instance indices can share output_dir.
         output_dir.mkdir(parents=True, exist_ok=True)
-        lock_fd = os.open(output_dir, os.O_RDONLY)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
+        with _locked_output_dir(output_dir):
             config_path = output_dir / "run.json"
             if config_path.exists():
                 if read_json(config_path) != run_config:
@@ -209,76 +230,103 @@ class Evaluator:
                 if any(output_dir.iterdir()):
                     raise ValueError(f"Expected an empty output directory for a new run: {output_dir}")
                 write_json_atomic(config_path, run_config)
-
-            results_dir = output_dir / "episodes"
-            video_dir = output_dir / "videos"
+            results_dir.mkdir(parents=True, exist_ok=True)
             if self.config.write_video:
                 video_dir.mkdir(parents=True, exist_ok=True)
 
-            # Retry error records on the next run; a completed rollout counts even if the task failed.
-            pending_episodes = [
-                episode
-                for episode in episodes
-                if not (
-                    (results_dir / f"{episode.episode_id}.json").exists()
-                    and read_json(results_dir / f"{episode.episode_id}.json")["status"] == "completed"
-                )
-            ]
+        # Retry error records on the next run; a completed rollout counts even if the task failed.
+        pending_by_rollout: dict[int, list[EvaluationEpisode]] = {}
+        episodes_needed: list[EvaluationEpisode] = []
+        seen_episode_ids: set[str] = set()
+        for rollout_id in range(self.config.num_rollouts):
+            pending_for_rollout = []
+            for episode in episodes:
+                result_path = results_dir / f"{self._result_stem(episode.episode_id, rollout_id)}.json"
+                if result_path.exists() and read_json(result_path)["status"] == "completed":
+                    continue
+                pending_for_rollout.append(episode)
+                if episode.episode_id not in seen_episode_ids:
+                    seen_episode_ids.add(episode.episode_id)
+                    episodes_needed.append(episode)
+            if pending_for_rollout:
+                pending_by_rollout[rollout_id] = pending_for_rollout
 
-            for group_episodes, group_snapshots in _group_episodes_by_topology(pending_episodes):
-                batch_size = min(self.config.num_envs, len(group_episodes))
-                if self._env is not None:
-                    self._env.close()
-                    self._env = None
-                if og.sim is not None:
-                    og.clear()
+        for group_episodes, group_snapshots in _group_episodes_by_topology(episodes_needed):
+            group_ids = {episode.episode_id for episode in group_episodes}
+            max_group_batch = max(
+                sum(1 for episode in rollout_eps if episode.episode_id in group_ids)
+                for rollout_eps in pending_by_rollout.values()
+            )
+            batch_size = min(self.config.num_envs, max_group_batch)
+            if self._env is not None:
+                self._env.close()
+                self._env = None
+            if og.sim is not None:
+                og.clear()
 
-                self._env = MemoryEnvironment(dataset.task_name, num_envs=batch_size)
-                self._env.load([group_snapshots[ep.episode_id] for ep in group_episodes])
+            self._env = MemoryEnvironment(dataset.task_name, num_envs=batch_size)
+            self._env.load([group_snapshots[ep.episode_id] for ep in group_episodes])
 
-                for start in range(0, len(group_episodes), batch_size):
-                    batch = group_episodes[start : start + batch_size]
+            for rollout_id, rollout_eps in sorted(pending_by_rollout.items()):
+                group_pending = [ep for ep in rollout_eps if ep.episode_id in group_ids]
+                for start in range(0, len(group_pending), batch_size):
+                    batch = group_pending[start : start + batch_size]
                     batch_results = self.rollout_batch(
                         batch,
                         self._env,
                         snapshots=group_snapshots,
                         budget=dataset.max_steps,
                         video_dir=video_dir if self.config.write_video else None,
+                        rollout_id=rollout_id,
                     )
                     for episode in batch:
                         result = batch_results[episode.episode_id]
-                        write_json_atomic(results_dir / f"{episode.episode_id}.json", result)
+                        stem = self._result_stem(episode.episode_id, rollout_id)
+                        write_json_atomic(results_dir / f"{stem}.json", result)
                         q_final = result.get("q_score", {}).get("final")
                         logger.info(
-                            "%s: %s (%d steps, q_score=%s)",
+                            "%s (rollout %d): %s (%d steps, q_score=%s)",
                             episode.episode_id,
+                            rollout_id,
                             result["end_reason"],
                             result["steps"],
                             f"{q_final:.3f}" if q_final is not None else "n/a",
                         )
 
-            # Summarize across the full test split, including episodes completed in earlier runs.
-            result_paths = (results_dir / f"{episode.episode_id}.json" for episode in dataset.episodes)
+        # Summarize across the full test split and all rollouts, including results from peer GPUs or earlier runs.
+        with _locked_output_dir(output_dir):
+            result_paths = [
+                results_dir / f"{self._result_stem(episode.episode_id, rollout_id)}.json"
+                for rollout_id in range(self.config.num_rollouts)
+                for episode in dataset.episodes
+            ]
             records = [read_json(path) for path in result_paths if path.is_file()]
-            summary = summarize_results(records, len(dataset.episodes))
+            summary = summarize_results(records, len(dataset.episodes) * self.config.num_rollouts)
             write_json_atomic(output_dir / "summary.json", summary)
-            logger.info(
-                "%s: %d/%d completed, %d successes, %d errors, %d missing | sr=%s q_score=%s | results=%s",
-                dataset.task_name,
-                summary["completed"],
-                summary["expected"],
-                summary["successes"],
-                summary["errors"],
-                summary["missing"],
-                f"{summary['sr']:.3f}" if summary["sr"] is not None else "n/a",
-                f"{summary['q_score']:.3f}" if summary["q_score"] is not None else "n/a",
-                output_dir,
-            )
 
-            completed_ids = {record["episode_id"] for record in records if record["status"] == "completed"}
-            return all(episode.episode_id in completed_ids for episode in episodes)
-        finally:
-            os.close(lock_fd)
+        logger.info(
+            "%s: %d/%d completed, %d successes, %d errors, %d missing | sr=%s q_score=%s | results=%s",
+            dataset.task_name,
+            summary["completed"],
+            summary["expected"],
+            summary["successes"],
+            summary["errors"],
+            summary["missing"],
+            f"{summary['sr']:.3f}" if summary["sr"] is not None else "n/a",
+            f"{summary['q_score']:.3f}" if summary["q_score"] is not None else "n/a",
+            output_dir,
+        )
+
+        completed_keys = {
+            (record["episode_id"], int(record.get("rollout_id", 0)))
+            for record in records
+            if record["status"] == "completed"
+        }
+        return all(
+            (episode.episode_id, rollout_id) in completed_keys
+            for rollout_id in range(self.config.num_rollouts)
+            for episode in episodes
+        )
 
     def rollout_batch(
         self,
@@ -288,6 +336,7 @@ class Evaluator:
         snapshots: Mapping[str, dict] | None = None,
         budget: int | None = None,
         video_dir: Path | None = None,
+        rollout_id: int = 0,
     ) -> dict[str, dict[str, Any]]:
         """Run a parallel batch of up to ``env.num_envs`` Query episodes, timing from step 0."""
         num_envs = env.num_envs
@@ -298,7 +347,11 @@ class Evaluator:
         if max_steps < 1:
             raise ValueError(f"budget must be >= 1, got {max_steps}")
 
-        results = {episode.episode_id: self._make_base_result(episode, max_steps) for episode in episodes}
+        rollout_seed = self.config.seed + rollout_id
+        results = {
+            episode.episode_id: self._make_base_result(episode, max_steps, rollout_id=rollout_id)
+            for episode in episodes
+        }
         slots = [
             EpisodeSlotState(env_idx=env_idx, episode=episodes[env_idx] if env_idx < len(episodes) else None)
             for env_idx in range(num_envs)
@@ -308,8 +361,8 @@ class Evaluator:
         start_time: float | None = None
         stage = "prepare_history"
         try:
-            seed_everything(self.config.seed)
-            self.policy.reset(seed=self.config.seed, num_envs=num_envs)
+            seed_everything(rollout_seed)
+            self.policy.reset(seed=rollout_seed, num_envs=num_envs)
             histories = [slot.episode.history if slot.episode is not None else None for slot in slots]
             self.policy.prepare_history(histories)
 
@@ -347,11 +400,12 @@ class Evaluator:
                     continue
                 slot.active = True
                 slot.initial_satisfied = initial_satisfied_map[slot.env_idx]
-                slot.metrics = env.create_metrics(slot.env_idx, human_stats=self.dataset.human_stats)
+                slot.metrics = env.create_metrics(slot.env_idx)
                 for metric in slot.metrics:
                     metric.reset()
                 if video_dir is not None and slot.episode is not None:
-                    video_path = str(video_dir / f"{slot.episode.episode_id}.mp4")
+                    video_stem = self._result_stem(slot.episode.episode_id, rollout_id)
+                    video_path = str(video_dir / f"{video_stem}.mp4")
                     slot.video_writer = create_video_writer(
                         fpath=video_path,
                         resolution=(448, 672),
@@ -367,8 +421,7 @@ class Evaluator:
 
                 stage = "act"
                 batched_obs = _stack_observations(slots, step)
-                instruction = self.dataset.instruction if step == 0 else None
-                raw_actions = self.policy.act(batched_obs, instruction)
+                raw_actions = self.policy.act(batched_obs, self.dataset.instruction)
                 actions = as_action(raw_actions, batch_size=num_envs)
 
                 # Inactive/finished slots receive zero actions so only active slots are driven.

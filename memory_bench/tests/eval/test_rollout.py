@@ -172,7 +172,7 @@ def test_batched_rollout_handles_staggered_completion_metrics_and_video(tmp_path
         0: [_FakeMetric({"agent_distance": {"base": 1.2, "left": 0.3, "right": 0.4}})],
         1: [_FakeMetric({"agent_distance": {"base": 2.4, "left": 0.5, "right": 0.6}})],
     }
-    env.create_metrics.side_effect = lambda env_idx, human_stats=None: metrics_by_env[env_idx]
+    env.create_metrics.side_effect = lambda env_idx: metrics_by_env[env_idx]
 
     written_frames = []
     fake_writers = []
@@ -199,7 +199,7 @@ def test_batched_rollout_handles_staggered_completion_metrics_and_video(tmp_path
     assert policy.reset.call_args == call(seed=11, num_envs=2)
     assert policy.prepare_history.call_args == call([ep0.history, ep1.history])
     assert policy.act.call_args_list[0].args[1] == "Query"
-    assert policy.act.call_args_list[1].args[1] is None
+    assert policy.act.call_args_list[1].args[1] == "Query"
 
     # Step 1 must zero out finished slot 0 while driving active slot 1.
     step1_actions = env.step.call_args_list[1].args[0]
@@ -355,3 +355,59 @@ def test_wall_time_starts_after_history_and_restore(monkeypatch, tmp_path):
     results = evaluator.Evaluator(dataset, policy, config).rollout_batch([episode], env, budget=1)
 
     assert elapsed == 35 and results["ep"]["wall_time_s"] == 5
+
+
+def test_multi_rollout_and_shared_output_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(evaluator, "seed_everything", lambda seed: seed)
+    run_dir = tmp_path / "shared_out"
+    scene_dir = tmp_path / "scenes"
+    episodes = []
+    for idx in (100, 101):
+        ep_id = f"episode_{idx:08d}"
+        scene_path = scene_dir / f"{ep_id}.json"
+        write_json_atomic(scene_path, _fake_snapshot())
+        episodes.append(EvaluationEpisode(ep_id, "A", 10, scene_path, {"observations": f"{ep_id}.parquet"}))
+
+    dataset = EvaluationDataset("task", tmp_path, "Query", 1, episodes)
+    created_envs = []
+
+    def make_fake_env(task_name, num_envs=1):
+        env = Mock()
+        env.num_envs = num_envs
+        env.restore_batch.side_effect = lambda slots: ({idx: [False] for idx in slots}, {})
+        env.initial_observations.side_effect = lambda: [_dummy_obs() for _ in range(num_envs)]
+        env.step.side_effect = lambda actions: [_dummy_obs() for _ in range(num_envs)]
+        env.goal_satisfaction.return_value = [True]
+        env.create_metrics.return_value = []
+        created_envs.append(env)
+        return env
+
+    monkeypatch.setattr(evaluator, "MemoryEnvironment", make_fake_env)
+
+    # Simulate two peer GPU processes sharing output_dir with disjoint instance_indices and num_rollouts=2.
+    policy_a = Mock()
+    policy_a.act.return_value = np.zeros((1, ACTION_DIM), dtype=np.float32)
+    runner_a = evaluator.Evaluator(
+        dataset,
+        policy_a,
+        EvalConfig(output_dir=run_dir, instance_indices=[0], num_envs=1, num_rollouts=2, seed=7),
+    )
+    assert runner_a.run()
+    assert policy_a.reset.call_args_list == [call(seed=7, num_envs=1), call(seed=8, num_envs=1)]
+    assert len(created_envs) == 1  # Single environment reused across rollouts.
+
+    policy_b = Mock()
+    policy_b.act.return_value = np.zeros((1, ACTION_DIM), dtype=np.float32)
+    runner_b = evaluator.Evaluator(
+        dataset,
+        policy_b,
+        EvalConfig(output_dir=run_dir, instance_indices=[1], num_envs=1, num_rollouts=2, seed=7),
+    )
+    assert runner_b.run()
+
+    summary = read_json(run_dir / "summary.json")
+    assert (summary["expected"], summary["completed"], summary["successes"], summary["missing"]) == (4, 4, 4, 0)
+    for ep in episodes:
+        for rollout_id in (0, 1):
+            rec = read_json(run_dir / "episodes" / f"{ep.episode_id}_r{rollout_id}.json")
+            assert rec["rollout_id"] == rollout_id and rec["seed"] == 7 + rollout_id

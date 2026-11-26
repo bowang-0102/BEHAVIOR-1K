@@ -39,18 +39,6 @@ def summarize_results(records: Sequence[dict], expected: int) -> dict:
     if mean_agent_distance is not None:
         summary["mean_agent_distance"] = mean_agent_distance
 
-    mean_norm_distance = _mean_nested_metrics(completed, "normalized_agent_distance")
-    if mean_norm_distance is not None:
-        summary["mean_normalized_agent_distance"] = mean_norm_distance
-
-    norm_times = [
-        record["time"]["normalized_time"]
-        for record in completed
-        if isinstance(record.get("time"), dict) and "normalized_time" in record["time"]
-    ]
-    if norm_times:
-        summary["mean_normalized_time"] = _mean(norm_times)
-
     return summary
 
 

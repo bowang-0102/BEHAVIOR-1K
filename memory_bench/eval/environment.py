@@ -69,25 +69,14 @@ class MemoryEnvAccessor:
 
 
 class MemoryAgentMetric(AgentMetric):
-    """AgentMetric adapter that gracefully omits normalized distances when human_stats is absent."""
+    """AgentMetric adapter that reports raw agent distances."""
 
-    def __init__(self, human_stats: dict[str, float] | None = None, env_accessor: MemoryEnvAccessor | None = None):
+    def __init__(self, env_accessor: MemoryEnvAccessor | None = None):
         MetricBase.__init__(self, env_idx=0, env_accessor=env_accessor)
         self.initialized = False
         self.delta_agent_distance: dict[str, list[float]] = {}
-        self.human_stats = (
-            None
-            if human_stats is None
-            else {
-                "base": human_stats["distance_traveled"],
-                "left": human_stats["left_eef_displacement"],
-                "right": human_stats["right_eef_displacement"],
-            }
-        )
 
     def _compute_episode_metrics(self, env, episode_info):
-        if self.human_stats is not None:
-            return super()._compute_episode_metrics(env, episode_info)
         all_distances = episode_info.get("delta_agent_distance", self.delta_agent_distance)
         return {
             "agent_distance": {k: sum(v) for k, v in all_distances.items()},
@@ -95,17 +84,13 @@ class MemoryAgentMetric(AgentMetric):
 
 
 class MemoryTaskMetric(TaskMetric):
-    """TaskMetric adapter that gracefully omits normalized_time when human_stats is absent."""
+    """TaskMetric adapter that reports q-score and simulator time."""
 
-    def __init__(self, human_stats: dict[str, float] | None = None, env_accessor: MemoryEnvAccessor | None = None):
+    def __init__(self, env_accessor: MemoryEnvAccessor | None = None):
         MetricBase.__init__(self, env_idx=0, env_accessor=env_accessor)
         self.timesteps = 0
-        self.human_stats = None if human_stats is None else {"steps": human_stats["length"]}
 
     def _compute_episode_metrics(self, env, episode_info):
-        if self.human_stats is not None:
-            return super()._compute_episode_metrics(env, episode_info)
-
         timesteps = episode_info.get("timesteps", [])[-1] if episode_info.get("timesteps") else self.timesteps
         final_q_score = compute_q_score(
             success=env.success,
@@ -193,12 +178,12 @@ class MemoryEnvironment:
         self.variant_ids = {}
         self.successes = {env_idx: False for env_idx in range(self.num_envs)}
 
-    def create_metrics(self, env_idx: int, human_stats: dict[str, float] | None = None) -> list[MetricBase]:
+    def create_metrics(self, env_idx: int) -> list[MetricBase]:
         """Create per-slot OmniGibson metrics bound to this environment slot."""
         accessor = self.accessors[env_idx]
         return [
-            MemoryAgentMetric(human_stats=human_stats, env_accessor=accessor),
-            MemoryTaskMetric(human_stats=human_stats, env_accessor=accessor),
+            MemoryAgentMetric(env_accessor=accessor),
+            MemoryTaskMetric(env_accessor=accessor),
         ]
 
     def _restore_slot_state(self, env_idx: int, snapshot: dict) -> tuple[dict[str, Any], dict[str, Any]]:

@@ -2,13 +2,15 @@ import functools
 import http
 import logging
 import threading
+import time
+import urllib.request
 from collections import deque
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import msgpack
 import numpy as np
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.sync.client import connect
 from websockets.sync.server import ServerConnection, serve
 
@@ -18,15 +20,17 @@ logger = logging.getLogger(__name__)
 
 ACTION_CHUNK_REQUEST_KEY = "__action_chunk_size__"
 DEFAULT_HANDSHAKE_TIMEOUT_S = 30.0
+DEFAULT_CONNECT_RETRY_S = 5.0
 DEFAULT_PING_INTERVAL = 60
 DEFAULT_PING_TIMEOUT = 300
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def pack_data(obj: Any) -> Any:
     """Encode NumPy arrays and scalars using OmniGibson's MessagePack wire representation."""
     if isinstance(obj, np.ndarray):
-        if obj.dtype not in (np.uint8, np.float32):
-            raise TypeError(f"Expected a uint8 or float32 ndarray, got {obj.dtype}")
+        if obj.dtype.kind not in "biuf":
+            raise TypeError(f"Unsupported ndarray dtype {obj.dtype}")
         return {
             b"__ndarray__": True,
             b"data": obj.tobytes(),
@@ -34,6 +38,8 @@ def pack_data(obj: Any) -> Any:
             b"shape": obj.shape,
         }
     if isinstance(obj, np.generic):
+        if obj.dtype.kind not in "biuf":
+            raise TypeError(f"Unsupported scalar dtype {obj.dtype}")
         return {
             b"__npgeneric__": True,
             b"data": obj.item(),
@@ -48,11 +54,14 @@ def unpack_data(obj: Any) -> Any:
         return obj
     if b"__ndarray__" in obj:
         dtype = np.dtype(obj[b"dtype"])
-        if dtype not in (np.uint8, np.float32):
+        if dtype.kind not in "biuf":
             raise ValueError(f"Unexpected wire dtype {dtype}")
         return np.frombuffer(obj[b"data"], dtype=dtype).reshape(obj[b"shape"])
     if b"__npgeneric__" in obj:
-        return np.dtype(obj[b"dtype"]).type(obj[b"data"])
+        dtype = np.dtype(obj[b"dtype"])
+        if dtype.kind not in "biuf":
+            raise ValueError(f"Unexpected wire dtype {dtype}")
+        return dtype.type(obj[b"data"])
     return obj
 
 
@@ -94,22 +103,46 @@ class WebsocketPolicyClient:
         self.server_metadata: dict | None = None
         self._connect()
 
+    def _wait_for_healthz(self) -> None:
+        health_url = f"http://{self.host}:{self.port}/healthz"
+        while True:
+            try:
+                with _NO_PROXY_OPENER.open(health_url, timeout=2) as response:
+                    if 200 <= response.status < 300:
+                        logger.info("Policy server health check passed at %s", health_url)
+                        return
+            except Exception:
+                pass
+            logger.info("Waiting for policy server at %s...", health_url)
+            time.sleep(DEFAULT_CONNECT_RETRY_S)
+
     def _connect(self) -> None:
-        self.socket = connect(
-            self.uri,
-            compression=None,
-            max_size=None,
-            ping_interval=DEFAULT_PING_INTERVAL,
-            ping_timeout=DEFAULT_PING_TIMEOUT,
-        )
-        try:
-            metadata = unpackb(self.socket.recv(timeout=DEFAULT_HANDSHAKE_TIMEOUT_S))
-            if not isinstance(metadata, dict) or "error" in metadata:
-                raise ValueError(f"Unexpected policy handshake: {metadata}")
-            self.server_metadata = metadata
-        except Exception:
-            self.close()
-            raise
+        while True:
+            try:
+                self.socket = connect(
+                    self.uri,
+                    compression=None,
+                    max_size=None,
+                    ping_interval=DEFAULT_PING_INTERVAL,
+                    ping_timeout=DEFAULT_PING_TIMEOUT,
+                )
+            except (ConnectionRefusedError, OSError, InvalidHandshake, EOFError) as error:
+                logger.info("Policy server at %s not ready (%s); waiting for /healthz...", self.uri, error)
+                self._wait_for_healthz()
+                continue
+
+            try:
+                raw = self.socket.recv(timeout=DEFAULT_HANDSHAKE_TIMEOUT_S)
+                if isinstance(raw, str):
+                    raise ValueError(f"Unexpected policy handshake: {raw}")
+                metadata = unpackb(raw)
+                if not isinstance(metadata, dict) or "error" in metadata:
+                    raise ValueError(f"Unexpected policy handshake: {metadata}")
+                self.server_metadata = metadata
+                return
+            except Exception:
+                self.close()
+                raise
 
     def close(self) -> None:
         if self.socket is not None:
@@ -119,7 +152,10 @@ class WebsocketPolicyClient:
     def _request(self, operation: str, **payload: Any) -> dict:
         request = {"op": operation, **payload}
         self.socket.send(packb(request))
-        response = unpackb(self.socket.recv())
+        raw = self.socket.recv()
+        if isinstance(raw, str):
+            raise RuntimeError(f"Policy {operation}: {raw}")
+        response = unpackb(raw)
         if "error" in response:
             raise RuntimeError(f"Policy {operation}: {response['error']}")
         return response

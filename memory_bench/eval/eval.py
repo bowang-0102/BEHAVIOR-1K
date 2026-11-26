@@ -65,6 +65,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Number of logical environments evaluated concurrently per batch (default: 1).",
     )
+    parser.add_argument(
+        "--num-rollouts",
+        type=int,
+        default=1,
+        help="Number of rollouts per episode (default: 1).",
+    )
     parser.add_argument("--max-steps", type=int, help="Per-episode step limit (default: the task's published budget).")
     parser.add_argument("--seed", type=int, default=0, help="Random seed for simulator and policy (default: 0).")
     parser.add_argument(
@@ -89,6 +95,8 @@ def parse_args(parser: argparse.ArgumentParser | None = None) -> argparse.Namesp
     args = parser.parse_args()
     if args.num_envs < 1:
         parser.error("--num-envs must be >= 1")
+    if args.num_rollouts < 1:
+        parser.error("--num-rollouts must be >= 1")
     if args.action_chunk_size < 1:
         parser.error("--action-chunk-size must be >= 1")
     if args.video_fps < 1:
@@ -124,6 +132,7 @@ def main() -> None:
         output_dir=output_dir,
         instance_indices=args.instance_indices,
         num_envs=args.num_envs,
+        num_rollouts=args.num_rollouts,
         seed=args.seed,
         write_video=args.write_video,
         video_fps=args.video_fps,

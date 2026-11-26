@@ -21,13 +21,6 @@ VIDEO_CAMERA_ROLES = {
     "right_wrist": "right_realsense_link_camera_0",
 }
 
-HUMAN_STATS_KEYS = (
-    "length",
-    "distance_traveled",
-    "left_eef_displacement",
-    "right_eef_displacement",
-)
-
 
 def seed_process(seed: int) -> int:
     """Seed lightweight RNGs used on policy hosts without requiring OmniGibson or PyTorch."""
@@ -104,7 +97,6 @@ __all__ = [
     "ACTION_DIM",
     "CAMERA_IMAGE_SIZES",
     "EXPECTED_FPS",
-    "HUMAN_STATS_KEYS",
     "PROPRIOCEPTION_DIM",
     "VIDEO_CAMERA_ROLES",
     "as_action",

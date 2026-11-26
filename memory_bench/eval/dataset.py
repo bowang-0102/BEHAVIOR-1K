@@ -2,7 +2,6 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from memory_bench.eval.utils.eval_utils import HUMAN_STATS_KEYS
 from memory_bench.utils.scene.state import read_json
 
 
@@ -24,7 +23,6 @@ class EvaluationDataset:
     instruction: str
     max_steps: int
     episodes: list[EvaluationEpisode]
-    human_stats: dict[str, float] | None = None
 
     @classmethod
     def load(
@@ -45,10 +43,6 @@ class EvaluationDataset:
             if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
                 raise ValueError(f"max_steps must be a positive integer, got {max_steps!r}")
             resolved_max_steps = max_steps
-
-        human_stats = None
-        if all(key in task for key in HUMAN_STATS_KEYS):
-            human_stats = {key: float(task[key]) for key in HUMAN_STATS_KEYS}
 
         metadata = Path("metadata") / task_name
         episodes_metadata = read_json(root / metadata / "test_episodes.json")
@@ -73,7 +67,6 @@ class EvaluationDataset:
             instruction=task["task"],
             max_steps=resolved_max_steps,
             episodes=episodes,
-            human_stats=human_stats,
         )
 
 
