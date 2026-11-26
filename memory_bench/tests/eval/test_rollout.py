@@ -411,3 +411,93 @@ def test_multi_rollout_and_shared_output_dir(tmp_path, monkeypatch):
         for rollout_id in (0, 1):
             rec = read_json(run_dir / "episodes" / f"{ep.episode_id}_r{rollout_id}.json")
             assert rec["rollout_id"] == rollout_id and rec["seed"] == 7 + rollout_id
+
+
+def test_restore_batch_preserves_awake_objects_and_steps_physics(monkeypatch):
+    from memory_bench.eval import environment
+
+    events = []
+
+    class _FakeObject:
+        def __init__(self, name: str, is_asleep: bool):
+            self.name = name
+            self.is_asleep = is_asleep
+
+        def wake(self):
+            self.is_asleep = False
+            events.append(("wake", self.name))
+
+        def sleep(self):
+            self.is_asleep = True
+            events.append(("sleep", self.name))
+
+        def update_visuals(self):
+            pass
+
+    book = _FakeObject("hardback_51", is_asleep=True)
+    clutter = _FakeObject("lamp_0", is_asleep=True)
+    robot = Mock(action_dim=ACTION_DIM, control_enabled=True, is_asleep=False)
+    robot.wake.side_effect = lambda: events.append(("wake", "robot"))
+
+    def fake_scene_load_state(state, serialized=False):
+        # Simulate moving the book back from the shelf: first load wakes it, clutter stays asleep.
+        book.is_asleep = False
+
+    def fake_entity_load_state(obj, object_state):
+        # Second kinematic pass sees the object already at target pose and would re-sleep it.
+        if object_state.get("is_asleep", False):
+            obj.sleep()
+
+    scene = SimpleNamespace(
+        robots=[robot],
+        objects=[book, clutter, robot],
+        object_registry=SimpleNamespace(get_dict=lambda key: {"hardback_51": book, "lamp_0": clutter, "robot": robot}),
+        load_state=fake_scene_load_state,
+    )
+
+    sim = SimpleNamespace(
+        physics_sim_view=SimpleNamespace(update_articulations_kinematic=Mock()),
+        step_physics=Mock(side_effect=lambda: events.append(("step_physics", book.is_asleep, clutter.is_asleep))),
+        _sim_context=SimpleNamespace(_physx_fabric_interface=SimpleNamespace(force_update=Mock())),
+        get_physics_dt=lambda: 1 / 120,
+        current_time=1.0,
+        fabric_hierarchy=SimpleNamespace(update_world_xforms=Mock()),
+    )
+
+    monkeypatch.setattr(environment.og, "sim", sim)
+    monkeypatch.setattr(environment.EntityPrim, "_load_state", fake_entity_load_state)
+    monkeypatch.setattr(environment, "sync_light_visibility_from_toggles", lambda s: None)
+    monkeypatch.setattr(environment, "require_entry_pose", lambda r, target: None)
+
+    mem_env = object.__new__(environment.MemoryEnvironment)
+    mem_env.env = SimpleNamespace(scenes=[scene])
+    mem_env.task = SimpleNamespace(
+        query_activity="mb_return_book_to_original_bookcase",
+        check_init=Mock(return_value=True),
+    )
+    mem_env.object_scopes = {}
+    mem_env.variant_ids = {}
+    mem_env.successes = {0: False}
+    mem_env.goal_satisfaction = Mock(return_value=[False])
+
+    snapshot = {
+        "metadata": {"task": {"activity_name": "mb_return_book_to_original_bookcase", "inst_to_name": {"book": "hardback_51"}}},
+        "robot": {"name": "robot", "position": [0.0, 0.0, 0.0], "orientation": [0.0, 0.0, 0.0, 1.0]},
+        "state": {
+            "registry": {
+                "object_registry": {
+                    "hardback_51": {"is_asleep": True},
+                    "lamp_0": {"is_asleep": True},
+                    "robot": {"is_asleep": False},
+                }
+            }
+        },
+    }
+
+    initial_satisfied, errors = mem_env.restore_batch({0: (snapshot, "B")})
+
+    assert errors == {}
+    assert initial_satisfied == {0: [False]}
+    sim.step_physics.assert_called_once()
+    assert ("step_physics", False, True) in events
+    mem_env.task.check_init.assert_called_once()

@@ -199,6 +199,9 @@ class MemoryEnvironment:
         # Clear any leftover grasp or controller state from a previous batch before restoring.
         robot.reset()
 
+        objects_by_name = scene.object_registry.get_dict("name")
+        awake_before = {name for name, obj in objects_by_name.items() if not obj.is_asleep}
+
         state = recursively_convert_to_torch(snapshot["state"])
         scene.load_state(state, serialized=False)
 
@@ -221,10 +224,14 @@ class MemoryEnvironment:
             world_pose = scene.convert_scene_relative_pose_to_world(*rel_pose)
             robot_target["position"], robot_target["orientation"] = world_pose
 
-        # Creating attachment joints can move objects. Reapply their recorded kinematics.
-        objects_by_name = scene.object_registry.get_dict("name")
+        # Creating attachment joints can move objects. Reapply their recorded kinematics without
+        # putting moved/awake objects back to sleep before step_physics() refreshes contacts.
         for name, object_state in registry_state["object_registry"].items():
-            EntityPrim._load_state(objects_by_name[name], object_state)
+            obj = objects_by_name[name]
+            was_awake = name in awake_before or not obj.is_asleep
+            EntityPrim._load_state(obj, object_state)
+            if was_awake:
+                obj.wake()
 
         for obj in scene.objects:
             obj.update_visuals()
@@ -234,10 +241,11 @@ class MemoryEnvironment:
         return robot_target, object_scope
 
     def _sync_physics_and_fabric(self) -> None:
-        """Refresh PhysX and Fabric caches so the first observation sees all restored poses."""
+        """Advance one physics substep and refresh Fabric caches so contacts and poses match the restored state."""
+        og.sim.physics_sim_view.update_articulations_kinematic()
+        og.sim.step_physics()
         og.sim.physics_sim_view.update_articulations_kinematic()
         og.sim._sim_context._physx_fabric_interface.force_update(og.sim.get_physics_dt(), og.sim.current_time)
-        og.sim._refresh_state_caches(dt=0.0)
         og.sim.fabric_hierarchy.update_world_xforms()
 
     def restore_batch(
