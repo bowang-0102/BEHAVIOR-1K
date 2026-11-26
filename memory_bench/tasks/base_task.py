@@ -129,20 +129,19 @@ class MemoryTask:
             self._compile_conditions("init", segment_id, objects, variant_id)
             self._compile_conditions("goal", segment_id, objects, variant_id)
 
-    def _evaluate_conditions(self, compiled, objects: Mapping[str, Any]) -> bool:
+    def _evaluate_conditions(self, compiled, objects: Mapping[str, Any]) -> tuple[bool, dict[str, list[int]]]:
         from bddl.condition_evaluation import evaluate_state
         from omnigibson.utils.bddl_utils import evaluate_bddl_predicate
 
         def evaluate(predicate, *names):
             return evaluate_bddl_predicate(predicate, *(objects[name] for name in names))
 
-        satisfied, _ = evaluate_state(compiled, evaluate)
-        return satisfied
+        return evaluate_state(compiled, evaluate)
 
     def check_init(self, segment_id: str, objects: Mapping[str, Any], variant_id: str) -> bool:
         """Check the BDDL initial conditions at a Key or Query entry boundary."""
         compiled = self._compile_conditions("init", segment_id, objects, variant_id)
-        return self._evaluate_conditions(compiled, objects)
+        return self._evaluate_conditions(compiled, objects)[0]
 
     def sample_initial_states(self, segment_id: str, objects: Mapping[str, Any], variant_id: str) -> None:
         """Initialize native unary states during preparation, preserving sampled geometry."""
@@ -170,4 +169,4 @@ class MemoryTask:
     def check_goal(self, segment_id: str, objects: Mapping[str, Any], variant_id: str) -> bool:
         """Check the segment's BDDL goal conditions against live objects."""
         compiled = self._compile_conditions("goal", segment_id, objects, variant_id)
-        return self._evaluate_conditions(compiled, objects)
+        return self._evaluate_conditions(compiled, objects)[0]
