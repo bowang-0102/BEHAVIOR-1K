@@ -305,8 +305,16 @@ def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
     config = EvalConfig(output_dir=run_dir, instance_indices=[1, 0], num_envs=1, seed=0)
     runner = evaluator.Evaluator(dataset, policy, config)
     assert not runner.run()
-    summary = read_json(run_dir / "summary.json")
-    assert (summary["completed"], summary["errors"], summary["missing"]) == (1, 1, 1)
+    results = read_json(run_dir / "results.json")
+    assert (results["completed"], results["errors"], results["missing"]) == (1, 1, 1)
+    assert results["is_complete"] is False
+    assert (results["sr"], results["q_score"], results["mean_steps"], results["mean_wall_time_s"]) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert "mean_agent_distance" not in results
 
     config.instance_indices = None
     assert runner.run()
@@ -314,9 +322,10 @@ def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
         call([episodes[i].history]) for i in (1, 0, 0, 2)
     ]
 
-    summary = read_json(run_dir / "summary.json")
-    assert summary["successes"] == 3 and summary["sr"] == 1.0
-    assert summary["mean_agent_distance"] == pytest.approx({"base": 1.0, "left": 0.2, "right": 0.3})
+    results = read_json(run_dir / "results.json")
+    assert results["is_complete"] is True
+    assert results["successes"] == 3 and results["sr"] == 1.0
+    assert results["mean_agent_distance"] == pytest.approx({"base": 1.0, "left": 0.2, "right": 0.3})
     run_cfg = read_json(run_dir / "run.json")
     assert run_cfg["max_steps"] == 1
 
@@ -405,8 +414,8 @@ def test_multi_rollout_and_shared_output_dir(tmp_path, monkeypatch):
     )
     assert runner_b.run()
 
-    summary = read_json(run_dir / "summary.json")
-    assert (summary["expected"], summary["completed"], summary["successes"], summary["missing"]) == (4, 4, 4, 0)
+    results = read_json(run_dir / "results.json")
+    assert (results["expected"], results["completed"], results["successes"], results["missing"]) == (4, 4, 4, 0)
     for ep in episodes:
         for rollout_id in (0, 1):
             rec = read_json(run_dir / "episodes" / f"{ep.episode_id}_r{rollout_id}.json")
@@ -501,3 +510,52 @@ def test_restore_batch_preserves_awake_objects_and_steps_physics(monkeypatch):
     sim.step_physics.assert_called_once()
     assert ("step_physics", False, True) in events
     mem_env.task.check_init.assert_called_once()
+
+
+def test_summarize_results_strict_completeness():
+    from memory_bench.eval.utils.score_utils import summarize_results
+
+    ok_a = {
+        "status": "completed",
+        "success": True,
+        "q_score": {"final": 1.0},
+        "steps": 10,
+        "wall_time_s": 2.0,
+        "agent_distance": {"base": 1.0, "left": 0.4},
+    }
+    ok_b = {
+        "status": "completed",
+        "success": False,
+        "q_score": {"final": 0.5},
+        "steps": 20,
+        "wall_time_s": 4.0,
+        "agent_distance": {"base": 3.0, "left": 0.6},
+    }
+    err = {"status": "error", "success": False, "steps": 0, "wall_time_s": None}
+
+    complete = summarize_results([ok_a, ok_b], expected=2)
+    assert complete["is_complete"] is True
+    assert (complete["expected"], complete["completed"], complete["errors"], complete["missing"], complete["successes"]) == (
+        2,
+        2,
+        0,
+        0,
+        1,
+    )
+    assert complete["sr"] == pytest.approx(0.5)
+    assert complete["q_score"] == pytest.approx(0.75)
+    assert complete["mean_steps"] == pytest.approx(15.0)
+    assert complete["mean_wall_time_s"] == pytest.approx(3.0)
+    assert complete["mean_agent_distance"] == pytest.approx({"base": 2.0, "left": 0.5})
+
+    for incomplete in (
+        summarize_results([ok_a], expected=2),
+        summarize_results([ok_a, err], expected=2),
+        summarize_results([], expected=0),
+    ):
+        assert incomplete["is_complete"] is False
+        assert incomplete["sr"] is None
+        assert incomplete["q_score"] is None
+        assert incomplete["mean_steps"] is None
+        assert incomplete["mean_wall_time_s"] is None
+        assert "mean_agent_distance" not in incomplete

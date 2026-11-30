@@ -58,7 +58,7 @@ class EvalConfig:
 
 @contextmanager
 def _locked_output_dir(output_dir: Path):
-    """Briefly lock an output directory while reading/writing shared run.json or summary.json."""
+    """Briefly lock an output directory while reading/writing shared run.json or results.json."""
     lock_fd = os.open(output_dir, os.O_RDONLY)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -208,7 +208,7 @@ class Evaluator:
         }
 
     def run(self) -> bool:
-        """Evaluate all selected incomplete episodes in parallel batches and write summary.json."""
+        """Evaluate all selected incomplete episodes in parallel batches and write results.json."""
         dataset = self.dataset
         output_dir = self.config.output_dir
         episodes = dataset.episodes
@@ -301,19 +301,19 @@ class Evaluator:
                 for episode in dataset.episodes
             ]
             records = [read_json(path) for path in result_paths if path.is_file()]
-            summary = summarize_results(records, len(dataset.episodes) * self.config.num_rollouts)
-            write_json_atomic(output_dir / "summary.json", summary)
+            results = summarize_results(records, len(dataset.episodes) * self.config.num_rollouts)
+            write_json_atomic(output_dir / "results.json", results)
 
         logger.info(
             "%s: %d/%d completed, %d successes, %d errors, %d missing | sr=%s q_score=%s | results=%s",
             dataset.task_name,
-            summary["completed"],
-            summary["expected"],
-            summary["successes"],
-            summary["errors"],
-            summary["missing"],
-            f"{summary['sr']:.3f}" if summary["sr"] is not None else "n/a",
-            f"{summary['q_score']:.3f}" if summary["q_score"] is not None else "n/a",
+            results["completed"],
+            results["expected"],
+            results["successes"],
+            results["errors"],
+            results["missing"],
+            f"{results['sr']:.3f}" if results["sr"] is not None else "n/a",
+            f"{results['q_score']:.3f}" if results["q_score"] is not None else "n/a",
             output_dir,
         )
 
