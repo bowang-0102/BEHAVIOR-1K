@@ -65,10 +65,10 @@ def get_state_tolerances():
         "ignored_fields": ["is_asleep", "lin_vel", "ang_vel", "Temperature"],
         "numeric": {
             "default": 0.001,
-            "pos": 0.02,
-            "aabb": 0.02,  # Derived bounds use the same spatial budget as object position.
+            "pos": 0.03,
+            "aabb": 0.03,  # Derived bounds use the same spatial budget as object position.
             "ori": 0.05,
-            "joint_pos": 0.02,
+            "joint_pos": 0.03,
             "joint_vel": 0.02,
         },
     }

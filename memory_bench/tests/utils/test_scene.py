@@ -359,7 +359,7 @@ def test_robot_boundary_uses_relaxed_position_radius(position, matches):
     else:
         with pytest.raises(ValueError, match="robot pose"):
             require_robot_match(actual, entry, "robot", tolerance, "Endpoint")
-    scene_objects(actual)["toy"]["root_link"]["pos"] = [0.025, 0, 0]
+    scene_objects(actual)["toy"]["root_link"]["pos"] = [0.035, 0, 0]
     with pytest.raises(ValueError, match="toy"):
         require_objects_match(actual, entry, {"toy"}, tolerance, "Task handoff")
 
