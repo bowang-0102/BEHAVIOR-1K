@@ -7,10 +7,10 @@ REPO=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
 
 # 从此目录读取已拼接的 episode，渲染结果写入 replay_shards/<会话 ID>/<episode>/。
 OUTPUT_ROOT=${OUTPUT_ROOT:-"$REPO/outputs/memory_bench_mb001_final"}
-# 会话 ID，对应 sessions/ 下的目录名。回放只渲染 RGB，并保留机器人状态。
+# 会话 ID，对应 memory_bench/configs/ 下的配置文件名。回放只渲染 RGB，并保留机器人状态。
 SESSION_ID=${SESSION_ID:-mb001_return_book_to_original_bookcase}
 # 起始实例编号（含），从 1 开始。
-FIRST_INSTANCE=${FIRST_INSTANCE:-82}
+FIRST_INSTANCE=${FIRST_INSTANCE:-1}
 # 结束实例编号（含）。
 LAST_INSTANCE=${LAST_INSTANCE:-150}
 # 物理 GPU 编号。每张卡只启动一个 worker，一次回放一个实例。
@@ -19,9 +19,9 @@ GPUS=(0 1 2 3)
 START_DELAY=${START_DELAY:-60}
 
 OUTPUT_ROOT=$(cd -- "$OUTPUT_ROOT" && pwd)
-SOURCE_CONFIG="$OUTPUT_ROOT/sessions/$SESSION_ID/config.yaml"
+SOURCE_CONFIG="$REPO/memory_bench/configs/$SESSION_ID.yaml"
 if [[ ! -f "$SOURCE_CONFIG" ]]; then
-    printf 'Session config not found: %s\n' "$SOURCE_CONFIG" >&2
+    printf 'Memory bench config not found: %s\n' "$SOURCE_CONFIG" >&2
     exit 1
 fi
 if (( FIRST_INSTANCE < 1 || LAST_INSTANCE < FIRST_INSTANCE || ${#GPUS[@]} == 0 )); then

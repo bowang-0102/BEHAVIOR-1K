@@ -6,28 +6,28 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
 
 # 会话与输出
-# 输出根目录：从 sessions/ 读取配置，向 recipes/ 和 reports/ 写入构建结果和报告。
-OUTPUT_ROOT="$REPO/outputs/memory_bench_mb001_final"
-# 会话 ID，对应 sessions/ 下包含 config.yaml 的目录名。
-SESSION_ID="mb001_return_book_to_original_bookcase"
+# 输出根目录：向 recipes/ 和 reports/ 写入构建结果和报告。
+OUTPUT_ROOT="$REPO/outputs/memory_bench_mb000_final"
+# 会话 ID，对应 memory_bench/configs/ 下的配置文件名。
+SESSION_ID="mb000_retrieve_bottle_of_milk"
 
 # 构建范围
 # 起始实例编号（含），实例从 1 开始编号。
 FIRST_INSTANCE=1
 # 结束实例编号（含）。
-LAST_INSTANCE=125
+LAST_INSTANCE=50
 
 # GPU 与并发
 # 参与构建的物理 GPU 编号，多张卡用空格分隔，例如 GPUS=(0 1)。 多卡可能会出bug
-GPUS=(0)
+GPUS=(2)
 # 每张卡最多同时运行的 worker 数，每个 worker 一次构建一个实例。
 WORKERS_PER_GPU=4
 # 相邻两个 worker 的启动间隔（秒），按 GPU 列表轮流启动。设为 0 可连续启动。
 START_DELAY=30
 
-SOURCE_CONFIG="$OUTPUT_ROOT/sessions/$SESSION_ID/config.yaml"
+SOURCE_CONFIG="$REPO/memory_bench/configs/$SESSION_ID.yaml"
 if [[ ! -f "$SOURCE_CONFIG" ]]; then
-    printf 'Session config not found: %s\n' "$SOURCE_CONFIG" >&2
+    printf 'Memory bench config not found: %s\n' "$SOURCE_CONFIG" >&2
     exit 1
 fi
 if (( FIRST_INSTANCE < 1 || LAST_INSTANCE < FIRST_INSTANCE || WORKERS_PER_GPU < 1 || ${#GPUS[@]} == 0 )); then
