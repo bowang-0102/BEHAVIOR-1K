@@ -21,7 +21,7 @@ finish_parallel_runtime() {
 }
 
 init_parallel_runtime() {
-    mkdir -p "$CACHE_ROOT"/{kit,warp,cuda,triton,numba}
+    mkdir -p "$CACHE_ROOT"/{kit,warp,cuda,triton,numba,inductor}
     exec {cache_lock_fd}>>"$CACHE_ROOT/cache.lock"
     # All batches hold a shared lock. Prune only when no other batch is using the cache.
     if flock -xn "$cache_lock_fd"; then
@@ -43,6 +43,8 @@ configure_parallel_worker() {
     export XDG_CACHE_HOME="$worker_dir/xdg"
     export CUDA_CACHE_PATH="$CACHE_ROOT/cuda"
     export TORCH_EXTENSIONS_DIR="$worker_dir/torch"
+    export TORCHINDUCTOR_CACHE_DIR="$CACHE_ROOT/inductor"
+    export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-2}"
     export TRITON_CACHE_DIR="$CACHE_ROOT/triton"
     export NUMBA_CACHE_DIR="$CACHE_ROOT/numba"
 }
