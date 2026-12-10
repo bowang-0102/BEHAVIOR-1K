@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MB_CONFIG="memory_bench/configs/mb002_place_reading_lamp_by_previous_state.yaml"
+MB_CONFIG="memory_bench/configs/mb002_place_flashlight_by_previous_state.yaml"
 export PYTHONPATH="$PWD"
 export PYTHONBREAKPOINT=0
 export OMNIGIBSON_GPU_ID=0

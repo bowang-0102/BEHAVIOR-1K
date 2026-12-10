@@ -4,7 +4,7 @@ _VARIANTS = ("A", "B")
 
 
 TASK = MemoryTask(
-    task_name="mb002_place_reading_lamp_by_previous_state",
+    task_name="mb002_place_flashlight_by_previous_state",
     scene_model="house_double_floor_upper",
     room_types=("bedroom",),
     whitelist={
@@ -13,16 +13,16 @@ TASK = MemoryTask(
         "bed.n.01": {"bed": {"klcjcy": None}},
         "bookcase.n.01": {"bookcase": {"kdnyfh": None}},
     },
-    key_activities=("mb_move_reading_lamp_to_bed",),
+    key_activities=("mb_move_flashlight_to_bed",),
     intervent_activities=("re_shelving_library_books", "setting_mousetraps"),
-    query_activity="mb_place_reading_lamp_by_previous_state",
+    query_activity="mb_place_flashlight_by_previous_state",
     query_instruction=(
         "Return the flashlight to where you took it from if it was on when you first found it, "
         "or place it on the low bookcase if it was off."
     ),
     key_instructions={
         variant: {
-            "mb_move_reading_lamp_to_bed": (
+            "mb_move_flashlight_to_bed": (
                 "Take the flashlight from the desk and place it on the bed, ensuring it is turned off."
             )
         }
@@ -46,7 +46,7 @@ TASK = MemoryTask(
             "write": ("flashlight.n.01_1",),
             "protected": ("flashlight.n.01_1", "desk.n.01_1", "bed.n.01_1", "bookcase.n.01_1"),
         }
-        for activity in ("mb_move_reading_lamp_to_bed", "mb_place_reading_lamp_by_previous_state")
+        for activity in ("mb_move_flashlight_to_bed", "mb_place_flashlight_by_previous_state")
     },
     init={
         "A": {

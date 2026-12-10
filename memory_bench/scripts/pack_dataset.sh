@@ -8,7 +8,7 @@ DATASET_ROOT="$REPO/outputs/MemoryBench-Dataset"
 MB_TASKS=(
     mb000_retrieve_bottle_of_milk
     mb001_return_book_to_original_bookcase
-    mb002_place_reading_lamp_by_previous_state
+    mb002_place_flashlight_by_previous_state
     mb003_place_radio_by_previous_state
     mb004_put_away_mug_and_tissue_box
     mb005_return_bowl_and_cutting_board

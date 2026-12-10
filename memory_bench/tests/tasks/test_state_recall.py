@@ -7,7 +7,7 @@ from bddl.parsing import parse_problem
 from omnigibson.object_states import OnTop, ToggledOn
 from omnigibson.utils.bddl_utils import evaluate_bddl_predicate
 
-from memory_bench.tasks.mb002_place_reading_lamp_by_previous_state import TASK as FLASHLIGHT
+from memory_bench.tasks.mb002_place_flashlight_by_previous_state import TASK as FLASHLIGHT
 from memory_bench.tasks.mb003_place_radio_by_previous_state import TASK as RADIO
 
 

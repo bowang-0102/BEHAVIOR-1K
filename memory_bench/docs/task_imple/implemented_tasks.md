@@ -125,11 +125,11 @@ A/B 交换来源书架绑定，Query 需要记住 Key 取书的书架。顶板�
 
 ## mb002 · Place the flashlight by its previous state
 
-任务标识为 `mb002_place_reading_lamp_by_previous_state`。入口：[任务代码](../../tasks/mb002_place_reading_lamp_by_previous_state.py)、[配置](../../configs/mb002_place_reading_lamp_by_previous_state.yaml)、[Key BDDL](../../../bddl3/bddl/activity_definitions/mb_move_reading_lamp_to_bed/problem0.bddl)、[Query BDDL](../../../bddl3/bddl/activity_definitions/mb_place_reading_lamp_by_previous_state/problem0.bddl)。
+任务标识为 `mb002_place_flashlight_by_previous_state`。入口：[任务代码](../../tasks/mb002_place_flashlight_by_previous_state.py)、[配置](../../configs/mb002_place_flashlight_by_previous_state.yaml)、[Key BDDL](../../../bddl3/bddl/activity_definitions/mb_move_flashlight_to_bed/problem0.bddl)、[Query BDDL](../../../bddl3/bddl/activity_definitions/mb_place_flashlight_by_previous_state/problem0.bddl)。
 
 ### 场景与资产
 
-使用 `house_double_floor_upper / bedroom_0`，与官方 task 37 `clean_a_trumpet` 使用同一房间。只插入一支单刚体手电筒 `flashlight/jtrbkc`，保持原尺寸（scale=1.0，长约 23.7 cm，最大直径约 5.5 cm）。手电筒替代阅读灯，保留原有任务流程、任务标识和活动名；任务代码及 BDDL 内部统一使用 `flashlight.n.01_1`。灯光通过 memory_bench 本地同步逻辑跟随 `ToggledOn` 状态。
+使用 `house_double_floor_upper / bedroom_0`，与官方 task 37 `clean_a_trumpet` 使用同一房间。只插入一支单刚体手电筒 `flashlight/jtrbkc`，保持原尺寸（scale=1.0，长约 23.7 cm，最大直径约 5.5 cm）。任务标识和活动名使用 flashlight，不再沿用 reading_lamp；BDDL 物体为 `flashlight.n.01_1`。灯光通过 memory_bench 本地同步逻辑跟随 `ToggledOn` 状态。
 
 | 用途 | 固定物体 |
 |---|---|
