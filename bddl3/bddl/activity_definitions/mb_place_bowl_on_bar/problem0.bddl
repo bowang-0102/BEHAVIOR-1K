@@ -3,7 +3,7 @@
     (:objects
         bowl.n.01_1 - bowl.n.01
         vessel.n.03_1 - vessel.n.03
-        chopping_board.n.01_1 - chopping_board.n.01
+        bottle__of__catsup.n.01_1 - bottle__of__catsup.n.01
         countertop.n.01_1 countertop.n.01_2 countertop.n.01_3 - countertop.n.01
         microwave.n.02_1 - microwave.n.02
         floor.n.01_1 - floor.n.01
@@ -12,7 +12,7 @@
     (:init
         (ontop bowl.n.01_1 microwave.n.02_1)
         (ontop vessel.n.03_1 countertop.n.01_1)
-        (ontop chopping_board.n.01_1 countertop.n.01_2)
+        (ontop bottle__of__catsup.n.01_1 countertop.n.01_2)
         (inroom countertop.n.01_1 kitchen)
         (inroom countertop.n.01_2 kitchen)
         (inroom countertop.n.01_3 kitchen)

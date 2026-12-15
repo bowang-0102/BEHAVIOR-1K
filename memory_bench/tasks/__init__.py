@@ -3,7 +3,7 @@ from memory_bench.tasks.mb001_return_book_to_original_bookcase import TASK as TA
 from memory_bench.tasks.mb002_place_flashlight_by_previous_state import TASK as TASK_002
 from memory_bench.tasks.mb003_place_radio_by_previous_state import TASK as TASK_003
 from memory_bench.tasks.mb004_put_away_mug_and_tissue_box import TASK as TASK_004
-from memory_bench.tasks.mb005_return_bowl_and_cutting_board import TASK as TASK_005
+from memory_bench.tasks.mb005_return_bowl_and_ketchup import TASK as TASK_005
 from memory_bench.tasks.mb006_place_gaming_controller_on_original_nightstand import TASK as TASK_006
 from memory_bench.tasks.mb007_retrieve_relocated_meat_jar import TASK as TASK_007
 

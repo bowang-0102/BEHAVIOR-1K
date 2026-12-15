@@ -11,7 +11,7 @@ MB_TASKS=(
     mb002_place_flashlight_by_previous_state
     mb003_place_radio_by_previous_state
     mb004_put_away_mug_and_tissue_box
-    mb005_return_bowl_and_cutting_board
+    mb005_return_bowl_and_ketchup
     mb006_place_gaming_controller_on_original_nightstand
     mb007_retrieve_relocated_meat_jar
 )

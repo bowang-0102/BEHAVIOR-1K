@@ -23,7 +23,7 @@ def _segment(recipe, segment_id):
     return next(item for item in recipe["segments"] if item["id"] == segment_id)
 
 
-@pytest.mark.parametrize("task_name", ["mb004_put_away_mug_and_tissue_box", "mb005_return_bowl_and_cutting_board"])
+@pytest.mark.parametrize("task_name", ["mb004_put_away_mug_and_tissue_box", "mb005_return_bowl_and_ketchup"])
 @pytest.mark.parametrize("order_index", [0, 1, 2])
 @pytest.mark.parametrize("invalid_input", [None, "operated_object", "support"])
 def test_independent_keys_build_and_compose_in_configured_orders(

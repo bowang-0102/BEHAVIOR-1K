@@ -1,4 +1,4 @@
-session_id: mb005_return_bowl_and_cutting_board
+session_id: mb005_return_bowl_and_ketchup
 paths:
   omnigibson_data_root: /data/bwang/code/b1k_mem/BEHAVIOR-1K/datasets
   intervent_rawdata_root: /data/bwang/datasets/2026-challenge-rawdata
@@ -16,9 +16,9 @@ assets:
     bowls:
       source: insert
       instances: [bowl.n.01_1, vessel.n.03_1]
-    cutting_board:
+    ketchup:
       source: insert
-      instances: [chopping_board.n.01_1]
+      instances: [bottle__of__catsup.n.01_1]
     counters:
       source: scene
       instances: [countertop.n.01_1, countertop.n.01_2, countertop.n.01_3]
@@ -33,7 +33,7 @@ segments:
     depends_on: []
   key_2:
     role: key_task
-    activity: mb_place_cutting_board_on_bar
+    activity: mb_place_ketchup_on_bar
     room_id: kitchen_0
     depends_on: []
   intervent_1:
@@ -50,7 +50,7 @@ segments:
     depends_on: []
   query:
     role: query_task
-    activity: mb_return_bowl_and_cutting_board
+    activity: mb_return_bowl_and_ketchup
     room_id: kitchen_0
     depends_on: [key_1, key_2]
 composition:

@@ -17,7 +17,7 @@ SP 为空间回忆，ST 为状态回忆，MI 为多条记忆整合，MU 为记�
 | mb002 | ST · L1 · 1K + 2I + Q | upper / bedroom_0 | 同一支手电筒从书桌暂放到床面并关闭；记住原先开关状态 | 原先开则归书桌并开启，原先关则收放矮书柜顶面并关闭 |
 | mb003 | ST · L1 · 1K + 2I + Q | lower / living_room_0 | 同一台收音机从茶几暂放到沙发并关闭；记住原先开关状态 | 原先开则放电视柜，原先关则归茶几，两个分支均保持关闭 |
 | mb004 | MI · L2 · 2K + 2I + Q | upper / living_room_0 | 分别从独立来源取杯子、纸巾盒到茶几 | 两件用品各归原来源 |
-| mb005 | MI · L2 · 2K + 2I + Q | single / kitchen_0 | 从微波炉顶部取碗到吧台，再从来源台面取砧板到吧台 | 取来的碗归微波炉顶部，砧板归原台面，另一只碗留吧台 |
+| mb005 | MI · L2 · 2K + 2I + Q | single / kitchen_0 | 从微波炉顶部取碗到吧台，再从来源台面取番茄酱到吧台 | 取来的碗归微波炉顶部，番茄酱归原台面，另一只碗留吧台 |
 | mb006 | MU · L2 · 随容器位置更新＋来源回忆 · 2K + 2I + Q | upper / bedroom_1 | 手柄从床头柜放进床上的盒子，再连盒搬到脚凳 | 手柄归还最初床头柜，盒子留在脚凳 |
 | mb007 | MU · L2 · 2K + 2I + Q | single / kitchen_0 | 从来源柜取空罐，装入微波炉台面砧板上的熟香肠并放回原柜，再将密封肉罐搬到另一个吊柜 | 从最新存放柜取肉罐到吧台，保持密封及香肠在罐内，关好全部柜门 |
 
@@ -225,30 +225,30 @@ Query BDDL 的 `or` 仅表示采样模板允许的两个终态；实际采集通
 
 **记忆要求：** K₁/K₂ 分别提供杯子与纸巾盒的来源信息，Query 需要联合两条记忆才能把两件用品都归还正确。两组来源独立变化，不能固定配对。
 
-## mb005 · Return the bowl and cutting board to their original locations
+## mb005 · Return the bowl and ketchup to their original locations
 
-入口：[任务代码](../../tasks/mb005_return_bowl_and_cutting_board.py)、[配置](../../configs/mb005_return_bowl_and_cutting_board.yaml)、[Key 1 BDDL](../../../bddl3/bddl/activity_definitions/mb_place_bowl_on_bar/problem0.bddl)、[Key 2 BDDL](../../../bddl3/bddl/activity_definitions/mb_place_cutting_board_on_bar/problem0.bddl)、[Query BDDL](../../../bddl3/bddl/activity_definitions/mb_return_bowl_and_cutting_board/problem0.bddl)。
+入口：[任务代码](../../tasks/mb005_return_bowl_and_ketchup.py)、[配置](../../configs/mb005_return_bowl_and_ketchup.yaml)、[Key 1 BDDL](../../../bddl3/bddl/activity_definitions/mb_place_bowl_on_bar/problem0.bddl)、[Key 2 BDDL](../../../bddl3/bddl/activity_definitions/mb_place_ketchup_on_bar/problem0.bddl)、[Query BDDL](../../../bddl3/bddl/activity_definitions/mb_return_bowl_and_ketchup/problem0.bddl)。
 
-使用 `house_single_floor / kitchen_0`，公共操作面为吧台 `bar_udatjt_0`。两只空碗为 `bowl/hpqjug`、`bowl/npuuir`，砧板为 `cutting_board/aibvew`。目标碗来源与归还位置固定为微波炉 `microwave_abzvij_0` 的顶部；另一只碗初始就在吧台。砧板来源为 `countertop_kelker_0` 或 `countertop_kelzer_0`，与目标碗身份独立组合为 `AS1`、`AS2`、`BS1`、`BS2`。壁架不再作为任务支撑物。
+使用 `house_single_floor / kitchen_0`，公共操作面为吧台 `bar_udatjt_0`。两只空碗为 `bowl/hpqjug`、`bowl/npuuir`，番茄酱为 `bottle_of_catsup/hvxkso`（外包尺寸约 5.5 × 8.1 × 18.1 cm）。目标碗来源与归还位置固定为微波炉 `microwave_abzvij_0` 的顶部；另一只碗初始就在吧台。番茄酱来源为 `countertop_kelker_0` 或 `countertop_kelzer_0`，与目标碗身份独立组合为 `AS1`、`AS2`、`BS1`、`BS2`。壁架不再作为任务支撑物。
 
 - **Key 1：** 从微波炉顶部取碗到吧台，与已有碗并排、不叠放。
-- **Key 2：** 从来源台面取砧板到吧台，不要求目标碗已搬到吧台；两条 Key 可交换顺序，原有碗始终留在吧台。
-- **Query：** 这次取来的碗归微波炉顶部，砧板归历史来源台面，另一只碗留吧台。
+- **Key 2：** 从来源台面取番茄酱到吧台，不要求目标碗已搬到吧台；两条 Key 可交换顺序，原有碗始终留在吧台。
+- **Query：** 这次取来的碗归微波炉顶部，番茄酱归历史来源台面，另一只碗留吧台。
 - **判定：** 全部使用原生 `ontop`；各片段仅写对应物品，家具保持原身份和布局。
 
 固定 Key 指令：
 
 > Take the bowl from the top of the microwave and place it on the bar beside the other bowl.
 
-> Take the cutting board from the counter and place it on the bar.
+> Take the ketchup from the counter and place it on the bar.
 
 固定 Query 指令：
 
-> Return the bowl you brought over to the top of the microwave and the cutting board to the counter you took it from, leaving the other bowl on the bar.
+> Return the bowl you brought over to the top of the microwave and the ketchup to the counter you took it from.
 
 间隔任务为 `outfit_a_basic_toolbox`（`utility_room_0`，task 19）和 `bringing_water`（主要房间 `living_room_0`，task 17，涉及厨房与客厅）。两项完整活动的任务物体互不重叠，并与 K/Q 隔离；本地须备齐 task 19、17 的官方录制。配置移除杂物间入口的 `sliding_door_tprpvb_7`。
 
-**记忆要求：** 联合“搬来哪只碗”和“砧板原台面”两条独立信息。Query 需要区分目标碗与原有碗，同时记住砧板来源；吧台摆位不能标识目标碗，Key 1 也不能提前泄漏砧板来源。
+**记忆要求：** 联合“搬来哪只碗”和“番茄酱原台面”两条独立信息。Query 需要区分目标碗与原有碗，同时记住番茄酱来源；吧台摆位不能标识目标碗，Key 1 也不能提前泄漏番茄酱来源。
 
 ## mb006 · Place the gaming controller back on its original nightstand
 
