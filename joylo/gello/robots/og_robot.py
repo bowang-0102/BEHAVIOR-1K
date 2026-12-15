@@ -40,6 +40,7 @@ from gello.utils.og_teleop_cfg import (
     N_COOLDOWN_SECS,
     RESOLUTION,
     ROBOT_CONFIGS,
+    ROLLBACK_CONFIRM_TIMEOUT_SECS,
     SIMPLIFIED_TRUNK_CONTROL,
     USE_FLUID,
     USE_VERTICAL_VISUALIZERS,
@@ -205,6 +206,7 @@ class OGRobotServer:
         self._waiting_to_resume = True
         self._should_update_checkpoint = False
         self._rollback_checkpoint_idx = None
+        self._rollback_select_time = None
         self._grasp_action = {arm: 1 for arm in self.robot.arm_names}
         self._blink_frequency = 1.0  # Hz
 
@@ -754,13 +756,34 @@ class OGRobotServer:
 
         self.obs = obs
 
+    def clear_rollback_selection(self):
+        """Clear any pending checkpoint rollback selection."""
+        self._rollback_checkpoint_idx = None
+        self._rollback_select_time = None
+
+    def _expire_rollback_selection(self, now=None):
+        """Cancel a pending rollback selection once its confirmation window expires."""
+        if getattr(self, "_rollback_checkpoint_idx", None) is None:
+            return
+        select_time = getattr(self, "_rollback_select_time", None)
+        if select_time is None:
+            return
+        if now is None:
+            now = time.time()
+        if now - select_time >= ROLLBACK_CONFIRM_TIMEOUT_SECS:
+            self.clear_rollback_selection()
+            if hasattr(self, "event_queue"):
+                self.event_queue[:] = [
+                    event for event in self.event_queue if event[0] != "rollback"
+                ]
+
     def resume_control(self):
         """Resume control after waiting"""
         if self._waiting_to_resume:
             self._waiting_to_resume = False
             self._resume_cooldown_time = time.time() + N_COOLDOWN_SECS
             self._in_cooldown = True
-            self._rollback_checkpoint_idx = None
+            self.clear_rollback_selection()
             if self._session_collector is None:
                 utils.add_status_event(
                     self.event_queue, "cooldown", "Control resumed. Please wait while the controls settle."
@@ -850,6 +873,8 @@ class OGRobotServer:
 
     def _process_button_inputs(self):
         """Process button inputs from controller"""
+        self._expire_rollback_selection()
+
         # If X is toggled from OFF -> ON, either:
         # (a) begin receiving commands, if currently paused, or
         # (b) record checkpoint, if actively running, or
@@ -906,6 +931,7 @@ class OGRobotServer:
                             checkpoint_gripper_action = 1 if float(gripper_command) > 0 else -1
                             self._grasp_action[arm] = checkpoint_gripper_action
 
+                        self.clear_rollback_selection()
                         if self._session_collector is not None:
                             self.sync_session_control_state()
                             self._session_collector.after_rollback()
@@ -933,10 +959,16 @@ class OGRobotServer:
                 # Increment rollback counter -- this means that we will rollback next time "X" is pressed
                 if self._rollback_checkpoint_idx is None:
                     self._rollback_checkpoint_idx = 0
+                total_checkpoints = len(self.env.checkpoint_states)
                 self._rollback_checkpoint_idx = (
-                    self._rollback_checkpoint_idx % len(self.env.checkpoint_states)
+                    self._rollback_checkpoint_idx % total_checkpoints
                 ) + 1
-                message = "Checkpoint selected. Press X (JoyCon) to restore, or Y to select another."
+                self._rollback_select_time = time.time()
+                checkpoint_num = total_checkpoints - self._rollback_checkpoint_idx + 1
+                message = (
+                    f"Checkpoint {checkpoint_num}/{total_checkpoints} selected. "
+                    "Press X (JoyCon) to restore, or Y to select another."
+                )
                 print(message)
                 utils.add_status_event(
                     self.event_queue,
@@ -1231,6 +1263,11 @@ class OGRobotServer:
         return action
 
     def pause(self):
+        if getattr(self, "_rollback_checkpoint_idx", None) is not None and hasattr(self, "event_queue"):
+            self.event_queue[:] = [
+                event for event in self.event_queue if event[0] != "rollback"
+            ]
+        self.clear_rollback_selection()
         self._waiting_to_resume = True
         if self._session_collector is not None:
             self._session_collector.cancel_ready()
@@ -1269,7 +1306,7 @@ class OGRobotServer:
         }
         self._should_update_checkpoint = False
         self._grasp_action = {arm: 1 for arm in self.robot.arm_names}
-        self._rollback_checkpoint_idx = None
+        self.clear_rollback_selection()
         for detector in self._gripper_action_signal_detectors.values():
             detector.reset()
         for arm in self.robot.arm_names:

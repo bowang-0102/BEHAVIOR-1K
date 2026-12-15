@@ -182,6 +182,7 @@ class SessionCollector:
         self.server.env.checkpoint_states.clear()
         self.server.env.checkpoint_step_idxs.clear()
         self.server._rollback_checkpoint_idx = None
+        self.server._rollback_select_time = None
         self.server._should_update_checkpoint = False
         self.server._frame_counter = 0
 
@@ -190,6 +191,7 @@ class SessionCollector:
         self.finish_requested = False
         self.cancel_ready()
         self.server._rollback_checkpoint_idx = None
+        self.server._rollback_select_time = None
         self._write_manifest()
         self._notify("Checkpoint restored. Recording is paused.")
 

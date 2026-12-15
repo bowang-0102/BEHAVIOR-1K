@@ -197,6 +197,7 @@ def button_server(session_server, monkeypatch):
     server._recording_path = "recording.hdf5"
     server._waiting_to_resume = False
     server._rollback_checkpoint_idx = None
+    server._rollback_select_time = None
     server._session_stop_requested = False
     server.event_queue = []
     server._xray_enabled = False
@@ -245,6 +246,119 @@ def test_session_joycon_checkpoint_and_rollback(button_server, monkeypatch):
     og_robot.og.sim.render.assert_called_once_with()
     server._session_collector.after_rollback.assert_called_once_with()
     assert server._waiting_to_resume
+    assert server._rollback_checkpoint_idx is None
+    assert server._rollback_select_time is None
+
+
+def test_rollback_selection_expires_after_timeout(button_server, monkeypatch):
+    server = button_server
+    server.env.checkpoint_states = [{}, {}]
+    clock = [10.0]
+    monkeypatch.setattr(og_robot.time, "time", lambda: clock[0])
+    monkeypatch.setattr(og_robot.utils.time, "time", lambda: clock[0])
+
+    # First Y press selects latest checkpoint (2/2)
+    server._joint_cmd["button_y"][0] = 1
+    server._process_button_inputs()
+    assert server._rollback_checkpoint_idx == 1
+    assert server._rollback_select_time == 10.0
+    assert any(event[0] == "rollback" and "2/2" in event[1] for event in server.event_queue)
+    server._joint_cmd["button_y"][0] = 0
+    server._process_button_inputs()
+
+    # Second Y press before timeout advances selection and refreshes the 3s timer
+    clock[0] = 12.0
+    server._joint_cmd["button_y"][0] = 1
+    server._process_button_inputs()
+    assert server._rollback_checkpoint_idx == 2
+    assert server._rollback_select_time == 12.0
+    assert any(event[0] == "rollback" and "1/2" in event[1] for event in server.event_queue)
+    server._joint_cmd["button_y"][0] = 0
+    server._process_button_inputs()
+
+    # Still within 3s of the second Y press -> remains armed
+    clock[0] = 14.9
+    server._process_button_inputs()
+    assert server._rollback_checkpoint_idx == 2
+
+    # Once 3s elapses without X, selection expires and X saves a checkpoint instead of rolling back
+    clock[0] = 15.0
+    server._joint_cmd["button_x"][0] = 1
+    server._process_button_inputs()
+    assert server._rollback_checkpoint_idx is None
+    assert server._rollback_select_time is None
+    assert all(event[0] != "rollback" for event in server.event_queue)
+    server.env.rollback_to_checkpoint.assert_not_called()
+    server.env.update_checkpoint.assert_called_once_with()
+
+
+def test_rollback_selection_restarts_from_latest_after_timeout(button_server, monkeypatch):
+    server = button_server
+    server.env.checkpoint_states = [{}, {}]
+    clock = [0.0]
+    monkeypatch.setattr(og_robot.time, "time", lambda: clock[0])
+    monkeypatch.setattr(og_robot.utils.time, "time", lambda: clock[0])
+
+    for _ in range(2):
+        server._joint_cmd["button_y"][0] = 1
+        server._process_button_inputs()
+        server._joint_cmd["button_y"][0] = 0
+        server._process_button_inputs()
+    assert server._rollback_checkpoint_idx == 2
+
+    clock[0] = og_robot.ROLLBACK_CONFIRM_TIMEOUT_SECS
+    server._joint_cmd["button_y"][0] = 1
+    server._process_button_inputs()
+    assert server._rollback_checkpoint_idx == 1
+    assert server._rollback_select_time == clock[0]
+
+
+def test_pause_clears_pending_rollback_selection(button_server, monkeypatch):
+    server = button_server
+    clock = [0.0]
+    monkeypatch.setattr(og_robot.time, "time", lambda: clock[0])
+    monkeypatch.setattr(og_robot.utils.time, "time", lambda: clock[0])
+
+    server._joint_cmd["button_y"][0] = 1
+    server._process_button_inputs()
+    server._joint_cmd["button_y"][0] = 0
+    server._process_button_inputs()
+    assert server._rollback_checkpoint_idx == 1
+    assert any(event[0] == "rollback" for event in server.event_queue)
+
+    server.pause()
+    assert server._waiting_to_resume
+    assert server._rollback_checkpoint_idx is None
+    assert server._rollback_select_time is None
+    assert all(event[0] != "rollback" for event in server.event_queue)
+
+    # Pressing JoyCon X while paused should request resume, not rollback
+    server._joint_cmd["button_x"][0] = 1
+    server._process_button_inputs()
+    assert server._session_collector.start_requested
+    server.env.rollback_to_checkpoint.assert_not_called()
+
+
+def test_non_session_rollback_clears_selection_and_keeps_restored_notice(button_server, monkeypatch):
+    server = button_server
+    server._session_collector = None
+    monkeypatch.setattr(og_robot.utils, "optimize_sim_settings", lambda **kwargs: None)
+
+    server._joint_cmd["button_y"][0] = 1
+    server._process_button_inputs()
+    server._joint_cmd["button_y"][0] = 0
+    server._process_button_inputs()
+
+    server._joint_cmd["button_x"][0] = 1
+    server._process_button_inputs()
+    server.env.rollback_to_checkpoint.assert_called_once_with(index=-1)
+    assert server._waiting_to_resume
+    assert server._rollback_checkpoint_idx is None
+    assert server._rollback_select_time is None
+    assert any(
+        event[0] == "rollback" and event[1] == "Checkpoint restored. Recording is paused."
+        for event in server.event_queue
+    )
 
 
 def test_session_joycon_a_works_with_dummy_task(button_server):
