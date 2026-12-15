@@ -1,3 +1,5 @@
+from collections import deque
+
 import cv2
 import numpy as np
 
@@ -73,3 +75,36 @@ def rasterize_mesh_bounds(grid, low_xyz, high_xyz, map_resolution, map_size, low
     high = np.minimum(high, np.asarray(grid.shape) - 1)
     if np.all(low <= high):
         grid[low[0]:high[0] + 1, low[1]:high[1] + 1] = 0
+
+
+def find_nearest_free_cell(grid, cell, max_radius_cells, walkable_grid=None):
+    """Find the nearest free cell within max_radius_cells without crossing unwalkable walls."""
+    rows, cols = grid.shape
+    start_r, start_c = int(cell[0]), int(cell[1])
+    if not (0 <= start_r < rows and 0 <= start_c < cols):
+        return None
+    if grid[start_r, start_c] != 0:
+        return (start_r, start_c)
+
+    max_dist_sq = max(0, max_radius_cells) ** 2
+    visited = {(start_r, start_c)}
+    queue = deque([(start_r, start_c)])
+    candidates = []
+
+    while queue:
+        r, c = queue.popleft()
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            nr, nc = r + dr, c + dc
+            if not (0 <= nr < rows and 0 <= nc < cols) or (nr, nc) in visited:
+                continue
+            dist_sq = (nr - start_r) ** 2 + (nc - start_c) ** 2
+            if dist_sq > max_dist_sq:
+                continue
+            if walkable_grid is not None and walkable_grid[nr, nc] == 0:
+                continue
+            visited.add((nr, nc))
+            if grid[nr, nc] != 0:
+                candidates.append((dist_sq, abs(nr - start_r) + abs(nc - start_c), nr, nc))
+            else:
+                queue.append((nr, nc))
+    return min(candidates)[2:] if candidates else None

@@ -233,7 +233,7 @@ def _record_bridge(
     from omnigibson.utils.python_utils import recursively_convert_to_torch
 
     from memory_bench.utils.navigation.navigation import (
-        ArmContactError, JointWaypointTimeout, drive_to_pose, move_joints, retreat_before_stow,
+        ArmContactError, InitialTurnStallError, JointWaypointTimeout, drive_to_pose, move_joints, retreat_before_stow,
     )
     from memory_bench.utils.recording.wrappers import SparseHDF5CollectionWrapper
 
@@ -337,16 +337,23 @@ def _record_bridge(
 
         # Drive the base to the next task's position and orientation.
         print(f"[Bridge]: navigating to {pose['position']}", flush=True)
-        nav_report = drive_to_pose(
-            env,
-            robot,
-            pose,
-            wrapper.step,
-            linear_speed=float(session.bridge.get("max_base_linear_velocity", 0.2)),
-            angular_speed=float(session.bridge.get("max_base_angular_velocity", 0.5)),
-            collision_check=False,
-            frame_count=lambda: len(wrapper.current_traj_history) - 1,
-        )
+        try:
+            nav_report = drive_to_pose(
+                env,
+                robot,
+                pose,
+                wrapper.step,
+                linear_speed=float(session.bridge.get("max_base_linear_velocity", 0.2)),
+                angular_speed=float(session.bridge.get("max_base_angular_velocity", 0.5)),
+                collision_check=False,
+                endpoint_escape_radius=0.35,
+                frame_count=lambda: len(wrapper.current_traj_history) - 1,
+            )
+        except InitialTurnStallError as error:
+            if stow_recovery is not None:
+                raise
+            print(f"[Bridge]: initial turn stalled: {error}", flush=True)
+            return "retreat"
 
         # Restore the next task's torso, arm, and gripper joint positions.
         print("[Bridge]: restoring the next task's joint pose", flush=True)

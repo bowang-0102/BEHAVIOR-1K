@@ -125,6 +125,7 @@ def navigation_scene(monkeypatch):
         map_size = 400
         map_resolution = 0.02
         floor_heights = th.tensor([0.0])
+        floor_map = [th.full((400, 400), 255, dtype=th.uint8)]
 
         def world_to_map(self, xy):
             return th.flip(th.as_tensor(xy) / self.map_resolution + self.map_size / 2, dims=(-1,)).int()
@@ -809,3 +810,72 @@ def test_mesh_bounds_only_block_colliders_in_robot_height_range():
     assert grid[15, 9] == 255
     assert grid[15, 15] == 0
     assert grid[15, 21] == 255
+
+
+def test_find_nearest_free_cell_respects_walls():
+    from memory_bench.utils.navigation.navigation_map import find_nearest_free_cell
+
+    grid = np.zeros((11, 11), dtype=np.uint8)
+    grid[5, 3] = 255  # Closer Euclidean cell, but across a wall.
+    grid[5, 8] = 255  # Reachable on the same side of the wall.
+    floor = np.full((11, 11), 255, dtype=np.uint8)
+    floor[:, 4] = 0  # Wall separating column 3 from column 5.
+
+    assert find_nearest_free_cell(grid, (5, 5), max_radius_cells=4, walkable_grid=floor) == (5, 8)
+    assert find_nearest_free_cell(grid, (5, 5), max_radius_cells=2, walkable_grid=floor) is None
+
+
+@pytest.mark.parametrize("blocked_end", ["source", "target"])
+def test_navigation_escapes_blocked_endpoint_within_radius(navigation_scene, blocked_end):
+    state = navigation_scene
+    if blocked_end == "source":
+        state.grid[199:202, 199:202] = 0
+        state.path = np.asarray([[0.06, 0.0], [1.0, 0.0]])
+    else:
+        state.grid[199:202, 249:252] = 0
+        state.path = np.asarray([[0.0, 0.0], [0.94, 0.0]])
+
+    result = navigation.drive_to_pose(
+        state.env,
+        state.robot,
+        {"position": [1.0, 0.0, 0.0], "orientation": state.robot.get_position_orientation()[1]},
+        state.step,
+        endpoint_escape_radius=0.1,
+    )
+    assert result["position_error"] <= 0.02
+    assert len(result["planned_waypoints"]) >= 3
+
+
+def test_last_waypoint_turn_away_from_target_yaw_tracks_heading_progress(navigation_scene):
+    state = navigation_scene
+    state.robot.yaw = 0.0
+    # Must turn +pi to drive toward [-3.1, 0.0] even though target_yaw is 0.0 (opposite to travel direction).
+    state.path = np.asarray([[0.0, 0.0], [-3.1, 0.0]])
+    result = navigation.drive_to_pose(
+        state.env,
+        state.robot,
+        {"position": [-3.1, 0.0, 0.0], "orientation": [0.0, 0.0, 0.0, 1.0]},
+        state.step,
+        linear_speed=1.0,
+        linear_acceleration=2.0,
+        angular_speed=0.45,
+        angular_acceleration=2.0,
+        max_steps_per_waypoint=180,
+    )
+    assert result["position_error"] <= 0.02
+    assert result["yaw_error"] <= 0.05
+
+
+def test_initial_turn_stall_raises_initial_turn_stall_error(navigation_scene):
+    state = navigation_scene
+    state.robot.yaw = 0.0
+    state.response_fraction = 0.0
+    state.path = np.asarray([[0.0, 0.0], [-1.0, 0.0]])
+    with pytest.raises(navigation.InitialTurnStallError, match="stopped making progress"):
+        navigation.drive_to_pose(
+            state.env,
+            state.robot,
+            {"position": [-1.0, 0.0, 0.0], "orientation": [0.0, 0.0, 0.0, 1.0]},
+            state.step,
+            max_steps_per_waypoint=15,
+        )

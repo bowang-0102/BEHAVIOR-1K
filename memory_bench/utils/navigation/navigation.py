@@ -98,6 +98,7 @@ def drive_to_pose(
     lookahead_distance=0.25,
     linear_acceleration=0.4,
     angular_acceleration=1.0,
+    endpoint_escape_radius=0.0,
 ):
     """Plan over the current traversability map and execute the route in closed loop.
 
@@ -124,7 +125,7 @@ def drive_to_pose(
         floors = floors.detach().cpu().numpy()
     floor = int(np.argmin(np.abs(np.asarray(floors) - float(position[2]))))
 
-    from memory_bench.utils.navigation.navigation_map import build_occupancy_map
+    from memory_bench.utils.navigation.navigation_map import build_occupancy_map, find_nearest_free_cell
 
     # Plan for the stowed robot; physical contacts remain checked on every recorded action.
     traversability = env.scene.trav_map
@@ -138,23 +139,59 @@ def drive_to_pose(
     target_cell = tuple(traversability.world_to_map(position[:2]).tolist())
     if any(cell[axis] < 0 or cell[axis] >= grid.shape[axis] for cell in (source_cell, target_cell) for axis in (0, 1)):
         raise RuntimeError("Navigation endpoint is outside the traversability map")
-    if grid[source_cell] == 0 or (not within_goal and grid[target_cell] == 0):
+
+    plan_source_cell, plan_target_cell = source_cell, target_cell
+    if endpoint_escape_radius > 0 and (grid[source_cell] == 0 or (not within_goal and grid[target_cell] == 0)):
+        max_escape_cells = math.ceil(endpoint_escape_radius / traversability.map_resolution)
+        floor_grid = traversability.floor_map[floor].cpu().numpy()
+        if grid[source_cell] == 0:
+            plan_source_cell = find_nearest_free_cell(grid, source_cell, max_escape_cells, floor_grid) or source_cell
+        if not within_goal and grid[target_cell] == 0:
+            plan_target_cell = find_nearest_free_cell(grid, target_cell, max_escape_cells, floor_grid) or target_cell
+
+    if grid[plan_source_cell] == 0 or (not within_goal and grid[plan_target_cell] == 0):
         raise RuntimeError(
             "Navigation endpoint is blocked on the base planning map: "
             f"source_free={bool(grid[source_cell])}, target_free={bool(grid[target_cell])}"
         )
 
-    if within_goal or _grid_segment_clear(grid, traversability, start, goal):
-        points = np.vstack((start, goal))
+    source_escaped = plan_source_cell != source_cell
+    target_escaped = plan_target_cell != target_cell
+    plan_start = (
+        traversability.map_to_world(th.tensor(plan_source_cell, dtype=th.float64) + 0.5).detach().cpu().numpy()
+        if source_escaped else start
+    )
+    plan_goal = (
+        traversability.map_to_world(th.tensor(plan_target_cell, dtype=th.float64) + 0.5).detach().cpu().numpy()
+        if target_escaped else goal
+    )
+    if source_escaped or target_escaped:
+        print(
+            "Escaped blocked navigation endpoint(s): "
+            f"source={source_escaped} ({float(np.linalg.norm(plan_start - start)):.3f}m), "
+            f"target={target_escaped} ({float(np.linalg.norm(plan_goal - goal)):.3f}m)",
+            flush=True,
+        )
+
+    if within_goal:
+        route = np.vstack((start, goal))
     else:
-        path_cells = astar(grid, source_cell, target_cell, allow_corner_cutting=False)
-        if path_cells is None:
-            raise RuntimeError(f"No traversable route to target pose {goal.tolist()}")
-        # Retain endpoint cell centers so exact poses cannot cut blocked neighbors.
-        path = traversability.map_to_world(path_cells.to(dtype=th.float64) + 0.5)
-        points = np.vstack((start, path.detach().cpu().numpy(), goal))
-    points = points[np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 1e-8]]
-    route = points if within_goal else _shortcut_route(points, grid, traversability)
+        if plan_source_cell == plan_target_cell or _grid_segment_clear(grid, traversability, plan_start, plan_goal):
+            core = np.vstack((plan_start, plan_goal))
+        else:
+            path_cells = astar(grid, plan_source_cell, plan_target_cell, allow_corner_cutting=False)
+            if path_cells is None:
+                raise RuntimeError(f"No traversable route to target pose {goal.tolist()}")
+            # Retain endpoint cell centers so exact poses cannot cut blocked neighbors.
+            path = traversability.map_to_world(path_cells.to(dtype=th.float64) + 0.5)
+            core = np.vstack((plan_start, path.detach().cpu().numpy(), plan_goal))
+        core = core[np.r_[True, np.linalg.norm(np.diff(core, axis=0), axis=1) > 1e-8]]
+        route = _shortcut_route(core, grid, traversability) if len(core) > 1 else core
+        if source_escaped:
+            route = np.vstack((start, route))
+        if target_escaped:
+            route = np.vstack((route, goal))
+    route = route[np.r_[True, np.linalg.norm(np.diff(route, axis=0), axis=1) > 1e-8]]
     planning_seconds = time.perf_counter() - planning_start
     print(
         f"Planned navigation route with {len(route)} waypoints at {traversability.map_resolution}m map resolution",
@@ -181,6 +218,7 @@ def drive_to_pose(
     previous_command_yaw = travel_yaw
     waypoint_index = min(1, len(route) - 1)
     final_align = within_goal
+    entered_final_align = within_goal
     turning = True
     hold_action = _base_action(robot)
     execution_start = time.perf_counter()
@@ -192,6 +230,7 @@ def drive_to_pose(
     last_progress_step = 0
     checkpoint_distance = float(np.linalg.norm(route[waypoint_index] - start))
     checkpoint_yaw_error = math.pi
+    final_yaw_checkpoint = math.pi
     # Stop inside the acceptance radius so turning drift cannot repeatedly switch phases.
     approach_tolerance = min(0.02, planar_tolerance * 2 / 3)
     step_budget = max_steps_per_waypoint * max(1, len(route), math.ceil(distances[-1]))
@@ -222,6 +261,9 @@ def drive_to_pose(
         ):
             if waypoint_index == len(route) - 1:
                 final_align = True
+                if not entered_final_align:
+                    entered_final_align = True
+                    last_progress_step = step_index
             else:
                 waypoint_index += 1
                 delta = route[waypoint_index] - xy
@@ -262,26 +304,41 @@ def drive_to_pose(
         else:
             desired_speed = min(linear_speed, math.sqrt(2 * linear_acceleration * distance))
             if distance <= lookahead_distance:
-                desired_speed = min(desired_speed, distance * 1.2)
+                crawl_floor = min(0.05, distance * 3.0)
+                desired_speed = min(desired_speed, max(crawl_floor, distance * 1.2))
             if distance <= approach_tolerance:
                 desired_speed = 0.0
                 desired_rotation = 0.0
             desired_speed *= max(0.0, math.cos(yaw_error))
 
         # Keep independent best errors; revisiting a phase does not erase stalled progress.
-        progress_yaw_error = (
-            abs(_angle_difference(target_yaw, yaw)) if waypoint_index == len(route) - 1 else abs(yaw_error)
-        )
+        abs_yaw_error = abs(yaw_error)
         distance_progress = checkpoint_distance - distance >= approach_tolerance / 4
-        yaw_progress = turning and checkpoint_yaw_error - progress_yaw_error >= yaw_tolerance / 4
+        yaw_checkpoint = final_yaw_checkpoint if final_align else checkpoint_yaw_error
+        yaw_progress = turning and yaw_checkpoint - abs_yaw_error >= yaw_tolerance / 4
         if distance_progress:
             checkpoint_distance = distance
         if yaw_progress:
-            checkpoint_yaw_error = progress_yaw_error
+            if final_align:
+                final_yaw_checkpoint = abs_yaw_error
+            else:
+                checkpoint_yaw_error = abs_yaw_error
         if distance_progress or yaw_progress:
             last_progress_step = step_index
         elif step_index - last_progress_step >= max_steps_per_waypoint:
-            raise RuntimeError("Navigation stopped making progress toward the target pose")
+            displacement = float(np.linalg.norm(xy - start))
+            error_cls = (
+                InitialTurnStallError
+                if waypoint_index == 1 and turning and not final_align and displacement < 0.15
+                else RuntimeError
+            )
+            raise error_cls(
+                "Navigation stopped making progress toward the target pose "
+                f"(waypoint={waypoint_index}/{len(route) - 1}, final_align={final_align}, "
+                f"turning={turning}, distance={distance:.3f}m, disp={displacement:.3f}m, "
+                f"yaw_error={yaw_error:.3f}rad, actual_speed={actual_speed:.3f}m/s, "
+                f"actual_rotation={actual_rotation:.3f}rad/s)"
+            )
 
         # Limit world-frame input changes without introducing a sideways command.
         heading_change = _angle_difference(yaw, previous_command_yaw)
@@ -335,6 +392,10 @@ def drive_to_pose(
     if start_actions is not None:
         result["frames"] = [start_actions, frame_count()]
     return result
+
+
+class InitialTurnStallError(RuntimeError):
+    """The robot stalled while rotating in place before leaving its starting pose."""
 
 
 class ArmContactError(RuntimeError):
