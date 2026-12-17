@@ -20,7 +20,7 @@ from omnigibson.utils.bddl_utils import evaluate_bddl_predicate
 from omnigibson.utils.python_utils import recursively_convert_to_torch
 
 from memory_bench.eval.utils.eval_utils import ACTION_DIM, format_policy_observation
-from memory_bench.tasks import TASKS
+from memory_bench.tasks import get_task
 from memory_bench.utils.scene.light_utils import sync_light_visibility_from_toggles
 from memory_bench.utils.teleop.teleop_control import require_entry_pose
 
@@ -114,7 +114,7 @@ class MemoryEnvironment:
             raise ValueError(f"num_envs must be >= 1, got {num_envs}")
         self.task_name = task_name
         self.num_envs = int(num_envs)
-        self.task = TASKS[task_name]
+        self.task = get_task(task_name)
         config_path = Path(__file__).resolve().parents[1] / "configs" / f"{task_name}.yaml"
         self.render_config = yaml.safe_load(config_path.read_text())["export"]
 

@@ -1,0 +1,82 @@
+session_id: mb009_interleaved_place_gaming_controller
+paths:
+  omnigibson_data_root: /data/bwang/code/BEHAVIOR-1K/datasets
+  intervent_rawdata_root: /data/bwang/datasets/2026-challenge-rawdata
+  output_root: /data/bwang/code/BEHAVIOR-1K/outputs/memory_bench_mb009_final
+benchmark:
+  level: 3
+  subtype: interleaved_interference
+  split: test_only
+scene_model: house_double_floor_upper
+ignored_doors: [door_pxhbim_1, door_pxhbim_2]  # 卧室 0 门、卧室 1 门
+memory_room: bedroom_1
+reuse:
+  seed: 1
+  count: 20
+  primary_session:
+    session_id: mb006_place_gaming_controller_on_original_nightstand
+    source_root: /data/bwang/code/BEHAVIOR-1K/outputs/memory_bench_mb006_final
+  external_sessions:
+    mb004:
+      session_id: mb004_put_away_mug_and_tissue_box
+      source_root: /data/bwang/code/BEHAVIOR-1K/outputs/memory_bench_mb004_final
+    mb002:
+      session_id: mb002_place_flashlight_by_previous_state
+      source_root: /data/bwang/code/BEHAVIOR-1K/outputs/memory_bench_mb002_final
+segments:
+  key_1:
+    role: key_task
+    activity: mb_put_gaming_controller_into_storage_box
+    room_id: bedroom_1
+    source: {session: primary, segment_id: key_1}
+    depends_on: []
+  key_2:
+    role: key_task
+    activity: mb_move_storage_box_to_footstool
+    room_id: bedroom_1
+    source: {session: primary, segment_id: key_2}
+    depends_on: [key_1]
+  mb004_k1:
+    role: external_task
+    activity: mb_place_mug_on_coffee_table
+    room_id: living_room_0
+    source: {session: mb004, segment_id: key_1}
+    depends_on: []
+  mb004_k2:
+    role: external_task
+    activity: mb_place_tissue_box_on_coffee_table
+    room_id: living_room_0
+    source: {session: mb004, segment_id: key_2}
+    depends_on: []
+  mb002_k1:
+    role: external_task
+    activity: mb_move_flashlight_to_bed
+    room_id: bedroom_0
+    source: {session: mb002, segment_id: key_1}
+    depends_on: []
+  query:
+    role: query_task
+    activity: mb_place_gaming_controller_on_original_nightstand
+    room_id: bedroom_1
+    source: {session: primary, segment_id: query}
+    depends_on: [key_1, key_2]
+composition:
+  demo_id: 1
+  order_seed: 1
+  instance_id: null
+  task_orders:
+    - [key_1, mb002_k1, key_2, mb004_k1, mb004_k2, query]
+    - [key_1, mb004_k1, key_2, mb002_k1, mb004_k2, query]
+    - [mb004_k1, key_1, mb002_k1, key_2, mb004_k2, query]
+bridge:
+  action_frequency: 30
+  max_base_linear_velocity: 0.4
+  max_base_angular_velocity: 0.5
+export:
+  obs_modalities: [proprio, rgb, depth_linear]
+  n_render_iterations: 3
+  sensor_config:
+    VisionSensor:
+      sensor_kwargs: {image_height: 480, image_width: 480}
+    "zed_link:Camera:0":
+      sensor_kwargs: {horizontal_aperture: 40, image_height: 720, image_width: 720}

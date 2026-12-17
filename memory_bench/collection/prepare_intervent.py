@@ -14,6 +14,8 @@ SCREENED_SOURCES = {
     ("mb000_retrieve_bottle_of_milk", 22): "task22_navigation_sources.json",
     ("mb003_place_radio_by_previous_state", 22): "task22_navigation_sources.json",
     ("mb003_place_radio_by_previous_state", 34): "task34_stable_poster_sources.json",
+    ("mb010_nested_retrieve_bottle_of_milk", 22): "task22_navigation_sources.json",
+    ("mb011_nested_place_radio_by_previous_state", 22): "task22_navigation_sources.json",
 }
 
 

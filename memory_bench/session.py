@@ -72,8 +72,18 @@ class Session:
         return self.config["benchmark"]
 
     @property
+    def is_reused(self):
+        return bool(self.reuse)
+
+    @property
+    def reuse(self):
+        return self.config.get("reuse", {})
+
+    @property
     def instance_sampling(self):
-        return self.config["instance_sampling"]
+        if "instance_sampling" in self.config:
+            return self.config["instance_sampling"]
+        return self.config["reuse"]
 
     @property
     def variant_sampling(self):
@@ -119,6 +129,10 @@ class Session:
         )
 
     @property
+    def external_ids(self):
+        return [key for key, item in self.segments.items() if item["role"] == "external_task"]
+
+    @property
     def query_id(self):
         queries = [key for key, item in self.segments.items() if item["role"] == "query_task"]
         if len(queries) != 1:
@@ -154,10 +168,30 @@ class Session:
         if set(query["depends_on"]) != set(key_ids):
             raise ValueError("Query must declare all of its memory Keys")
 
-        # TODO: Support Level 3.
-        level = 1 if len(key_ids) == 1 else 2
-        if not key_ids or self.benchmark["level"] != level:
-            raise ValueError("benchmark.level must match the number of required Keys")
+        external_ids = self.external_ids
+        expected_level = 3 if external_ids else (1 if len(key_ids) == 1 else 2)
+        if not key_ids or self.benchmark["level"] != expected_level:
+            raise ValueError("benchmark.level must match the session structure")
+
+        if external_ids and not self.is_reused:
+            raise ValueError("external_task segments require a reuse configuration")
+        if self.is_reused:
+            if self.benchmark.get("split") != "test_only":
+                raise ValueError("Reused sessions must declare benchmark.split == 'test_only'")
+            primary = self.reuse.get("primary_session")
+            external_sessions = self.reuse.get("external_sessions")
+            if not isinstance(primary, dict) or not primary.get("session_id") or not primary.get("source_root"):
+                raise ValueError("reuse.primary_session requires session_id and source_root")
+            if not isinstance(external_sessions, dict) or not external_sessions or not external_ids:
+                raise ValueError("Reused sessions require reuse.external_sessions and external_task segments")
+            primary_task = get_task(primary["session_id"])
+            if primary_task.query_activity != self.task.query_activity or primary_task.scene_model != self.scene_model:
+                raise ValueError("reuse.primary_session must match task query_activity and scene_model")
+            for alias, ext_cfg in external_sessions.items():
+                if not isinstance(ext_cfg, dict) or not ext_cfg.get("session_id") or not ext_cfg.get("source_root"):
+                    raise ValueError(f"reuse.external_sessions.{alias} requires session_id and source_root")
+                if get_task(ext_cfg["session_id"]).scene_model != self.scene_model:
+                    raise ValueError(f"External session {alias} scene_model differs from session scene_model")
 
         # Episode and collection order.
         for order in self.composition["task_orders"]:
@@ -166,10 +200,37 @@ class Session:
             if not set(self.segments[key]["depends_on"]).issubset(key_ids[:i]):
                 raise ValueError(f"Collection order violates dependencies of {key}")
 
-        # Intervening tasks have distinct primary rooms outside the memory room.
+        # Intervening and external tasks have distinct primary rooms outside the memory room.
         memory_room = self.memory_room
         if any(self.segments[key]["room_id"] != memory_room for key in [*key_ids, query_id]):
             raise ValueError("All Keys and Query must share the memory room instance")
-        rooms = [item["room_id"] for item in self.segments.values() if item["role"] == "intervent_task"]
-        if memory_room in rooms or len(rooms) != len(set(rooms)):
+        intervent_rooms = [item["room_id"] for item in self.segments.values() if item["role"] == "intervent_task"]
+        if memory_room in intervent_rooms or len(intervent_rooms) != len(set(intervent_rooms)):
             raise ValueError("Intervening tasks need distinct room instances outside the memory room as primary rooms")
+
+        if external_ids:
+            external_sessions = self.reuse["external_sessions"]
+            ext_rooms_by_alias = {}
+            ext_segs_by_alias = {}
+            for seg_id in external_ids:
+                seg = self.segments[seg_id]
+                src = seg.get("source") or {}
+                alias = src.get("session")
+                if alias not in external_sessions or not src.get("segment_id"):
+                    raise ValueError(f"external_task {seg_id} must declare valid source.session and source.segment_id")
+                ext_task = get_task(external_sessions[alias]["session_id"])
+                allowed_acts = {*ext_task.key_activities, ext_task.query_activity}
+                if seg["activity"] not in allowed_acts:
+                    raise ValueError(f"external_task {seg_id} activity {seg['activity']!r} not in {alias}")
+                ext_segs_by_alias.setdefault(alias, set()).add(seg_id)
+                prev_room = ext_rooms_by_alias.setdefault(alias, seg["room_id"])
+                if prev_room != seg["room_id"]:
+                    raise ValueError(f"All external_task segments of {alias} must share one room_id")
+            for alias, seg_ids in ext_segs_by_alias.items():
+                for seg_id in seg_ids:
+                    bad_deps = set(self.segments[seg_id]["depends_on"]) - seg_ids
+                    if bad_deps:
+                        raise ValueError(f"external_task {seg_id} depends on segments outside {alias}: {sorted(bad_deps)}")
+            all_non_memory_rooms = [*intervent_rooms, *ext_rooms_by_alias.values()]
+            if memory_room in all_non_memory_rooms or len(all_non_memory_rooms) != len(set(all_non_memory_rooms)):
+                raise ValueError("External and intervening tasks need distinct room instances outside the memory room")

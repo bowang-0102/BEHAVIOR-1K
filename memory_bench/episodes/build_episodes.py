@@ -10,6 +10,7 @@ from pathlib import Path
 import h5py
 
 from memory_bench.session import Session
+from memory_bench.tasks import get_task
 from memory_bench.utils.episode.recipe import recipe_segment
 from memory_bench.utils.recording.reader import compatible_interfaces
 from memory_bench.utils.recording.segments import (
@@ -49,6 +50,28 @@ def check_assets(session, segments, protected):
         conflicts = set(segments[key]["objects"]["used"]) & (occupied - set(protected))
         if conflicts:
             raise ValueError(f"K/Q asset isolation conflict for {key}: {sorted(conflicts)}")
+    if session.external_ids:
+        primary_usage = set()
+        for key in [*session.key_ids, session.query_id]:
+            primary_usage.update(segments[key]["objects"]["used"])
+            primary_usage.update(segments[key]["objects"]["read"])
+            primary_usage.update(segments[key]["objects"]["write"])
+        ext_groups = {}
+        for key in session.external_ids:
+            alias = session.segments[key]["source"]["session"]
+            grp = ext_groups.setdefault(alias, set())
+            grp.update(segments[key]["objects"]["used"])
+            grp.update(segments[key]["objects"]["read"])
+            grp.update(segments[key]["objects"]["write"])
+        seen = set(primary_usage)
+        for alias, grp in ext_groups.items():
+            overlap = grp & seen
+            if overlap:
+                raise ValueError(f"External task asset isolation conflict for {alias}: {sorted(overlap)}")
+            intervent_overlap = grp & (occupied - set(protected))
+            if intervent_overlap:
+                raise ValueError(f"External task {alias} overlaps intervent assets: {sorted(intervent_overlap)}")
+            seen.update(grp)
 
 
 def build_bridges(session, scene, order, segments, episode_id, instance_id, *, first_entry=None, protected=None):
@@ -140,7 +163,92 @@ def build_bridges(session, scene, order, segments, episode_id, instance_id, *, f
     return sequence, bridges
 
 
+def _reused_collected_segments(session, instance):
+    sources = read_json(session.paths.session_dir / "source_assignments.json")
+    entry = sources["instances"][str(instance["instance_id"])]
+    segments = {}
+
+    p_info = entry["primary"]
+    p_root = Path(p_info["source_root"])
+    p_task = get_task(p_info["session_id"])
+    p_seg_map = {
+        seg_id: (session.segments[seg_id].get("source") or {}).get("segment_id", seg_id)
+        for seg_id in [*session.key_ids, session.query_id]
+    }
+    p_manifest = load_collection_manifest(
+        session,
+        instance,
+        Path(p_info["manifest"]),
+        source_root=p_root,
+        expected_session_id=p_info["session_id"],
+        expected_instance_id=p_info["instance_id"],
+        expected_variant_id=p_info["variant_id"],
+        expected_tro=Path(p_info["tro"]),
+        required_keys=list(p_seg_map.values()),
+    )
+    for seg_id, src_seg_id in p_seg_map.items():
+        segments[seg_id] = describe_collected(
+            session,
+            seg_id,
+            instance,
+            p_manifest["segments"][src_seg_id],
+            source_root=p_root,
+            source_task=p_task,
+            source_bindings=p_info["bindings"][src_seg_id],
+            source_variant_id=p_info["variant_id"],
+            source_provenance={
+                "session_id": p_info["session_id"],
+                "instance_id": p_info["instance_id"],
+                "variant_id": p_info["variant_id"],
+                "run_id": p_info["run_id"],
+                "segment_id": src_seg_id,
+            },
+        )
+
+    ext_segs_by_alias = {}
+    for seg_id in session.external_ids:
+        src = session.segments[seg_id]["source"]
+        ext_segs_by_alias.setdefault(src["session"], []).append((seg_id, src["segment_id"]))
+
+    for alias, pairs in ext_segs_by_alias.items():
+        e_info = entry["external"][alias]
+        e_root = Path(e_info["source_root"])
+        e_task = get_task(e_info["session_id"])
+        e_manifest = load_collection_manifest(
+            session,
+            instance,
+            Path(e_info["manifest"]),
+            source_root=e_root,
+            expected_session_id=e_info["session_id"],
+            expected_instance_id=e_info["instance_id"],
+            expected_variant_id=e_info["variant_id"],
+            expected_tro=Path(e_info["tro"]),
+            required_keys=[src_seg_id for _, src_seg_id in pairs],
+        )
+        for seg_id, src_seg_id in pairs:
+            segments[seg_id] = describe_collected(
+                session,
+                seg_id,
+                instance,
+                e_manifest["segments"][src_seg_id],
+                source_root=e_root,
+                source_task=e_task,
+                source_bindings=e_info["bindings"][src_seg_id],
+                source_variant_id=e_info["variant_id"],
+                source_provenance={
+                    "session_id": e_info["session_id"],
+                    "instance_id": e_info["instance_id"],
+                    "variant_id": e_info["variant_id"],
+                    "run_id": e_info["run_id"],
+                    "segment_id": src_seg_id,
+                },
+            )
+    return validate_segments(segments)
+
+
 def _collected_segments(session, instance, directory):
+    if session.is_reused:
+        return _reused_collected_segments(session, instance)
     demo_id = session.composition["demo_id"]
     if demo_id is None:
         manifests = sorted(
@@ -184,7 +292,7 @@ def build_episode(session, instance_id, order):
 
     # Load the prepared instance and the selected K/Q collection run.
     directory = session.paths.recordings_dir / f"instance_{instance_id:04d}"
-    if session.composition["demo_id"] is None and not directory.is_dir():
+    if not session.is_reused and session.composition["demo_id"] is None and not directory.is_dir():
         return None
     tro_path = session.paths.session_dir / "tro" / f"instance_{instance_id:04d}.json"
     instance, scene = load_instance_scene(session, tro_path)

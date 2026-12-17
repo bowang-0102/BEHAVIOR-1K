@@ -20,7 +20,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from memory_bench.episodes.pack_dataset import pack_shards
-from memory_bench.tasks import TASKS
+from memory_bench.tasks import get_task
 from memory_bench.utils.episode.recipe import episode_annotations, validate_annotations
 from memory_bench.utils.scene.state import read_json
 
@@ -402,6 +402,9 @@ def _build_catalog_and_legacy_files(
     train_query_lengths: list[int],
     *,
     is_full_train: bool,
+    test_query_lengths: list[int] | None = None,
+    explicit_max_steps: int | None = None,
+    primary_session: str | None = None,
 ) -> tuple[str, list[Path], list[Path]]:
     """Build updated ``metadata/task.jsonl`` content and collect matching legacy metadata files."""
     task_name = task.task_name
@@ -453,10 +456,19 @@ def _build_catalog_and_legacy_files(
             saved_budget = settings["max_steps"]
 
     task_row["max_steps"] = saved_budget
-    if is_full_train:
+    if is_full_train and train_query_lengths:
         task_row["max_steps"] = math.ceil(
             EVAL_TIMEOUT_MULTIPLIER * sum(train_query_lengths) / len(train_query_lengths)
         )
+    elif explicit_max_steps is not None:
+        task_row["max_steps"] = int(explicit_max_steps)
+    elif task_row["max_steps"] is None:
+        if primary_session and primary_session in by_name and by_name[primary_session].get("max_steps") is not None:
+            task_row["max_steps"] = by_name[primary_session]["max_steps"]
+        elif test_query_lengths:
+            task_row["max_steps"] = math.ceil(
+                EVAL_TIMEOUT_MULTIPLIER * sum(test_query_lengths) / len(test_query_lengths)
+            )
     if (saved and saved["task"] != task.query_instruction) or (
         saved_budget is not None and saved_budget != task_row["max_steps"]
     ):
@@ -544,18 +556,23 @@ def pack_single_task(
     dataset_root: str | Path | None = None,
     split_path: str | Path = SPLIT,
     release_root: str | Path | None = None,
-) -> tuple[Path, Path]:
+    max_steps: int | None = None,
+) -> tuple[Path | None, Path]:
     split = read_json(split_path)
-    task = TASKS[split["task_name"]]
+    task = get_task(split["task_name"])
     task_name = task.task_name
 
     train, test, reserve = (split[name] for name in ("train", "test", "reserve"))
     all_ids = train + test + reserve
     if len(set(all_ids)) != len(all_ids):
         raise ValueError("Episode IDs must be unique across the train, test and reserve sets")
+    is_test_only = len(train) == 0
     if train_count is None:
         train_count = len(train)
-    if train != sorted(train) or not 1 <= train_count <= len(train):
+    if is_test_only:
+        if train_count != 0 or not test:
+            raise ValueError("Test-only split requires train_count == 0 and at least one test episode")
+    elif train != sorted(train) or not 1 <= train_count <= len(train):
         raise ValueError(f"Expected sorted training IDs and a train count between 1 and {len(train)}")
 
     layout = _ReleaseLayout.build(
@@ -577,6 +594,7 @@ def pack_single_task(
     test_records: list[dict[str, Any]] = []
     histories: dict[str, Any] = {}
     train_query_lengths: list[int] = []
+    test_query_lengths: list[int] = []
     seen_instances: set[int] = set()
 
     layout.release.mkdir(parents=True, exist_ok=True)
@@ -661,6 +679,7 @@ def pack_single_task(
                 history_build=history_build,
                 reuse_history=reuse_history,
             )
+            test_query_lengths.append(query["frames"][1] - query["frames"][0])
             test_records.append(record)
             histories[record["episode_id"]] = history_entry
 
@@ -678,11 +697,15 @@ def pack_single_task(
         (build / layout.episodes_path).write_text(json.dumps(meta, indent=2) + "\n")
         (build / layout.observations_path).write_text(json.dumps(index, indent=2) + "\n")
 
+        explicit_budget = max_steps if max_steps is not None else split.get("max_steps")
         catalog_text, flat_manifests, legacy_files = _build_catalog_and_legacy_files(
             layout,
             task,
             train_query_lengths,
-            is_full_train=train_count == len(train),
+            is_full_train=(not is_test_only and train_count == len(train)),
+            test_query_lengths=test_query_lengths,
+            explicit_max_steps=explicit_budget,
+            primary_session=split.get("primary_session"),
         )
         (build / layout.catalog_path).write_text(catalog_text)
 
@@ -701,10 +724,11 @@ def pack_single_task(
         )
 
         # Publish training dataset and test artifacts atomically (catalog last).
-        if layout.destination.exists():
-            _verify_training_release(layout.destination, source_episodes, shard_inputs)
-        else:
-            pack_shards([task], shard_inputs, layout.destination, source_episodes=source_episodes)
+        if not is_test_only:
+            if layout.destination.exists():
+                _verify_training_release(layout.destination, source_episodes, shard_inputs)
+            else:
+                pack_shards([task], shard_inputs, layout.destination, source_episodes=source_episodes)
 
         if history_build != layout.history_dir:
             layout.history_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -729,7 +753,7 @@ def pack_single_task(
                 parent.rmdir()
 
     # Preserve the Python return contract for existing callers.
-    return layout.destination, layout.instances
+    return (None if is_test_only else layout.destination), layout.instances
 
 
 def parse_args() -> argparse.Namespace:
@@ -739,13 +763,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--release-root", type=Path, help="Destination for this task's release (default: source root)")
     parser.add_argument("--train-count", type=int, help="Number of training episodes to pack (default: all in split)")
     parser.add_argument("--dataset-root", type=Path, help="Training output directory (required for a subset)")
+    parser.add_argument("--max-steps", type=int, help="Explicit evaluation step budget (for test-only releases without a training split)")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    for path in pack_single_task(args.source_root, args.train_count, args.dataset_root, args.split, args.release_root):
-        print(path)
+    for path in pack_single_task(
+        args.source_root, args.train_count, args.dataset_root, args.split, args.release_root, args.max_steps
+    ):
+        if path is not None:
+            print(path)
 
 
 if __name__ == "__main__":

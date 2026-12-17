@@ -123,19 +123,25 @@ def compose_trajectory(session, scene, assembled, protected, episode_id, instanc
                         raise ValueError(f"Bridge write list differs from its validated recording: {item['identity']['id']}")
                     boundary_objects.update(validated_writes)
 
-                # K/Q recordings must belong to this instance and retain their collected action end.
+                # Collected K/Q and external recordings must match their provenance and retain their action end.
                 key = item["identity"]["id"]
-                if key in [*session.key_ids, session.query_id]:
+                if key in [*session.key_ids, session.query_id, *session.external_ids]:
                     source_data = reader.stream["data"]
                     if not source_data.attrs.get("collection_complete", False):
                         raise ValueError(f"Incomplete collected source: {key}")
+                    prov = item.get("source_provenance")
+                    exp_session = prov["session_id"] if prov else session.session_id
+                    exp_instance = prov["instance_id"] if prov else instance["instance_id"]
+                    exp_variant = prov["variant_id"] if prov else instance["variant_id"]
+                    exp_run = prov["run_id"] if prov else source_path.parent.name
+                    exp_segment = prov["segment_id"] if prov else key
                     for name, expected in (
-                        ("session_id", session.session_id), ("instance_id", instance["instance_id"]),
-                        ("variant_id", instance["variant_id"]), ("run_id", source_path.parent.name),
+                        ("session_id", exp_session), ("instance_id", exp_instance),
+                        ("variant_id", exp_variant), ("run_id", exp_run),
                     ):
                         if source_data.attrs[name] != expected:
                             raise ValueError(f"Collected source {name} differs from its demo: {key}")
-                    if source_data.attrs["segment_id"] != key:
+                    if source_data.attrs["segment_id"] != exp_segment:
                         raise ValueError(f"Collected source segment_id differs from its demo: {key}")
                     if not 0 <= start < end == len(reader.group["action"]):
                         raise ValueError(f"Collected source must retain its original action end: {key}")

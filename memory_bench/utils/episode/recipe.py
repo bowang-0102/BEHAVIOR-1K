@@ -36,6 +36,8 @@ def recipe_segment(segment):
     }
     if "states" in segment:
         result["states"] = {key: segment["states"][key] for key in ("directory", "entry", "exit")}
+    if "source_provenance" in segment:
+        result["source_provenance"] = deepcopy(segment["source_provenance"])
     result["objects"] = {key: deepcopy(segment["objects"][key]) for key in ("used", "read", "write")}
     return result
 
@@ -58,6 +60,8 @@ def load_recipe_segments(session, recipe):
         }
         if "states" in segment:
             item["states"] = deepcopy(segment["states"])
+        if "source_provenance" in segment:
+            item["source_provenance"] = deepcopy(segment["source_provenance"])
         segments[key] = item
     return validate_segments(segments)
 
