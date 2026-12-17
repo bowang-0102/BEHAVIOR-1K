@@ -206,8 +206,9 @@ def test_batched_rollout_handles_staggered_completion_metrics_and_video(tmp_path
     np.testing.assert_array_equal(step1_actions[0], np.zeros(ACTION_DIM, dtype=np.float32))
     np.testing.assert_array_equal(step1_actions[1], np.full(ACTION_DIM, 2.0, dtype=np.float32))
 
-    assert (results[ep0.episode_id]["steps"], results[ep0.episode_id]["end_reason"], results[ep0.episode_id]["q_score"]["final"]) == (1, "success", 1.0)
-    assert (results[ep1.episode_id]["steps"], results[ep1.episode_id]["end_reason"], results[ep1.episode_id]["q_score"]["final"]) == (2, "step_limit", 0.5)
+    assert (results[ep0.episode_id]["steps"], results[ep0.episode_id]["end_reason"], results[ep0.episode_id]["success"]) == (1, "success", True)
+    assert (results[ep1.episode_id]["steps"], results[ep1.episode_id]["end_reason"], results[ep1.episode_id]["success"]) == (2, "step_limit", False)
+    assert "q_score" not in results[ep0.episode_id] and "q_score" not in results[ep1.episode_id]
     assert results[ep0.episode_id]["agent_distance"]["base"] == 1.2
     assert results[ep1.episode_id]["agent_distance"]["base"] == 2.4
     assert len(fake_writers) == 2
@@ -308,12 +309,8 @@ def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
     results = read_json(run_dir / "results.json")
     assert (results["completed"], results["errors"], results["missing"]) == (1, 1, 1)
     assert results["is_complete"] is False
-    assert (results["sr"], results["q_score"], results["mean_steps"], results["mean_wall_time_s"]) == (
-        None,
-        None,
-        None,
-        None,
-    )
+    assert "q_score" not in results
+    assert (results["sr"], results["mean_steps"], results["mean_wall_time_s"]) == (None, None, None)
     assert "mean_agent_distance" not in results
 
     config.instance_indices = None
@@ -483,8 +480,10 @@ def test_restore_batch_preserves_awake_objects_and_steps_physics(monkeypatch):
     mem_env.task = SimpleNamespace(
         query_activity="mb_return_book_to_original_bookcase",
         check_init=Mock(return_value=True),
+        memory_decision={},
     )
     mem_env.object_scopes = {}
+    mem_env.variant_scopes = {}
     mem_env.variant_ids = {}
     mem_env.successes = {0: False}
     mem_env.goal_satisfaction = Mock(return_value=[False])
@@ -518,7 +517,7 @@ def test_summarize_results_strict_completeness():
     ok_a = {
         "status": "completed",
         "success": True,
-        "q_score": {"final": 1.0},
+        "memory_decision": {"decided": True, "correct": True, "step": 5},
         "steps": 10,
         "wall_time_s": 2.0,
         "agent_distance": {"base": 1.0, "left": 0.4},
@@ -526,27 +525,43 @@ def test_summarize_results_strict_completeness():
     ok_b = {
         "status": "completed",
         "success": False,
-        "q_score": {"final": 0.5},
+        "memory_decision": {"decided": True, "correct": False, "step": 12},
         "steps": 20,
         "wall_time_s": 4.0,
         "agent_distance": {"base": 3.0, "left": 0.6},
     }
+    ok_c = {
+        "status": "completed",
+        "success": False,
+        "memory_decision": {"decided": False, "correct": False, "step": None},
+        "steps": 30,
+        "wall_time_s": 6.0,
+        "agent_distance": {"base": 2.0, "left": 0.5},
+    }
     err = {"status": "error", "success": False, "steps": 0, "wall_time_s": None}
 
-    complete = summarize_results([ok_a, ok_b], expected=2)
+    complete = summarize_results([ok_a, ok_b, ok_c], expected=3)
     assert complete["is_complete"] is True
     assert (complete["expected"], complete["completed"], complete["errors"], complete["missing"], complete["successes"]) == (
-        2,
-        2,
+        3,
+        3,
         0,
         0,
         1,
     )
-    assert complete["sr"] == pytest.approx(0.5)
-    assert complete["q_score"] == pytest.approx(0.75)
-    assert complete["mean_steps"] == pytest.approx(15.0)
-    assert complete["mean_wall_time_s"] == pytest.approx(3.0)
+    assert (complete["memory_correct"], complete["memory_decided"]) == (1, 2)
+    assert complete["sr"] == pytest.approx(1 / 3)
+    assert complete["mem_acc"] == pytest.approx(0.5)
+    assert complete["completion_rate"] == pytest.approx(2 / 3)
+    assert "q_score" not in complete
+    assert complete["mean_steps"] == pytest.approx(20.0)
+    assert complete["mean_wall_time_s"] == pytest.approx(4.0)
     assert complete["mean_agent_distance"] == pytest.approx({"base": 2.0, "left": 0.5})
+
+    # Zero decisions -> mem_acc is None while completion_rate is 0.0
+    zero_dec = summarize_results([ok_c], expected=1)
+    assert zero_dec["mem_acc"] is None
+    assert zero_dec["completion_rate"] == pytest.approx(0.0)
 
     for incomplete in (
         summarize_results([ok_a], expected=2),
@@ -555,7 +570,44 @@ def test_summarize_results_strict_completeness():
     ):
         assert incomplete["is_complete"] is False
         assert incomplete["sr"] is None
-        assert incomplete["q_score"] is None
+        assert incomplete["mem_acc"] is None
+        assert incomplete["completion_rate"] is None
+        assert "q_score" not in incomplete
         assert incomplete["mean_steps"] is None
         assert incomplete["mean_wall_time_s"] is None
         assert "mean_agent_distance" not in incomplete
+
+
+def test_memory_task_metric_locks_first_commitment(monkeypatch):
+    from types import SimpleNamespace
+    import omnigibson as og
+    from memory_bench.eval.environment import MemoryTaskMetric
+
+    monkeypatch.setattr(og, "sim", SimpleNamespace(get_rendering_dt=lambda: 1.0 / 30.0))
+
+    # Simulate wrong commitment on step 1, then trial-and-error right commitment on step 2
+    matches_seq = [[], ["B"], ["A"]]
+    step_idx = {"i": 0}
+    accessor = SimpleNamespace(
+        scene="scene0",
+        variant_id="A",
+        get_goal_option_satisfaction=lambda: [[False]],
+        matched_memory_decisions=lambda: matches_seq[step_idx["i"]],
+    )
+    metric = MemoryTaskMetric(env_accessor=accessor)
+    metric.reset()
+    for i in range(3):
+        step_idx["i"] = i
+        metric.step(action=None, obs={}, reward=0.0, terminated=False, truncated=False, info={})
+    agg = metric.aggregate()
+    assert agg["memory_decision"] == {"decided": True, "correct": False, "step": 2}
+
+    # Simulate right first commitment on step 1 (matching multi-variant subset like mb007)
+    matches_seq = [["AB", "CB"], ["BA"]]
+    metric.reset()
+    accessor.variant_id = "AB"
+    for i in range(2):
+        step_idx["i"] = i
+        metric.step(action=None, obs={}, reward=0.0, terminated=False, truncated=False, info={})
+    agg2 = metric.aggregate()
+    assert agg2["memory_decision"] == {"decided": True, "correct": True, "step": 1}

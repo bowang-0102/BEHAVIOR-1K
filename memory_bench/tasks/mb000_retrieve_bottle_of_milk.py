@@ -154,4 +154,8 @@ TASK = MemoryTask(
             ],
         },
     },
+    memory_decision={
+        "A": [["open", "electric_refrigerator.n.01_1"]],
+        "B": [["open", "microwave.n.02_1"]],
+    },
 )

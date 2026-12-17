@@ -13,7 +13,6 @@ from omnigibson.envs.data_wrapper import _add_recorded_non_kin_states_to_scene_f
 from omnigibson.eval.utils.eval_utils import PROPRIOCEPTION_INDICES
 from omnigibson.macros import gm
 from omnigibson.metrics import AgentMetric, MetricBase, TaskMetric
-from omnigibson.metrics.task_metric import compute_q_score
 from omnigibson.prims.entity_prim import EntityPrim
 from omnigibson.utils import transform_utils as T
 from omnigibson.utils.bddl_utils import evaluate_bddl_predicate
@@ -64,8 +63,15 @@ class MemoryEnvAccessor:
     def success(self) -> bool:
         return bool(self.memory_env.successes[self.env_idx])
 
+    @property
+    def variant_id(self) -> str:
+        return self.memory_env.variant_ids[self.env_idx]
+
     def get_goal_option_satisfaction(self) -> list[list[bool]]:
         return [self.memory_env.goal_satisfaction(self.env_idx)]
+
+    def matched_memory_decisions(self) -> list[str]:
+        return self.memory_env.matched_memory_decisions(self.env_idx)
 
 
 class MemoryAgentMetric(AgentMetric):
@@ -84,21 +90,39 @@ class MemoryAgentMetric(AgentMetric):
 
 
 class MemoryTaskMetric(TaskMetric):
-    """TaskMetric adapter that reports q-score and simulator time."""
+    """TaskMetric adapter that tracks first-committed memory decision and simulator time."""
 
     def __init__(self, env_accessor: MemoryEnvAccessor | None = None):
         MetricBase.__init__(self, env_idx=0, env_accessor=env_accessor)
         self.timesteps = 0
+        self.memory_decided = False
+        self.memory_correct = False
+        self.memory_decision_step: int | None = None
+
+    def reset(self, env=None):
+        super().reset(env)
+        self.memory_decided = False
+        self.memory_correct = False
+        self.memory_decision_step = None
+
+    def _compute_step_metrics(self, env, action, obs, reward, terminated, truncated, info):
+        result = super()._compute_step_metrics(env, action, obs, reward, terminated, truncated, info)
+        if not self.memory_decided:
+            matched = env.matched_memory_decisions()
+            if matched:
+                self.memory_decided = True
+                self.memory_correct = env.variant_id in matched
+                self.memory_decision_step = self.timesteps
+        return result
 
     def _compute_episode_metrics(self, env, episode_info):
         timesteps = episode_info.get("timesteps", [])[-1] if episode_info.get("timesteps") else self.timesteps
-        final_q_score = compute_q_score(
-            success=env.success,
-            now_satisfied_options=env.get_goal_option_satisfaction(),
-            initial_satisfied_options=self.initial_predicate_states,
-        )
         return {
-            "q_score": {"final": final_q_score},
+            "memory_decision": {
+                "decided": self.memory_decided,
+                "correct": self.memory_correct,
+                "step": self.memory_decision_step,
+            },
             "time": {
                 "simulator_steps": timesteps,
                 "simulator_time": timesteps * self.render_timestep,
@@ -175,6 +199,7 @@ class MemoryEnvironment:
 
         self.accessors = [MemoryEnvAccessor(self, env_idx) for env_idx in range(self.num_envs)]
         self.object_scopes = {}
+        self.variant_scopes = {}
         self.variant_ids = {}
         self.successes = {env_idx: False for env_idx in range(self.num_envs)}
 
@@ -275,6 +300,9 @@ class MemoryEnvironment:
                     raise ValueError("Failed to restore the Query entry state")
                 self.object_scopes[env_idx] = object_scope
                 self.variant_ids[env_idx] = variant_id
+                self.variant_scopes[env_idx] = (
+                    self.task.variant_object_scopes(object_scope, variant_id) if self.task.memory_decision else {}
+                )
 
                 satisfied = self.goal_satisfaction(env_idx)
                 if all(satisfied):
@@ -312,6 +340,14 @@ class MemoryEnvironment:
         satisfied = [bool(condition.evaluate(evaluate)) for condition in goal_conditions]
         self.successes[env_idx] = all(satisfied)
         return satisfied
+
+    def matched_memory_decisions(self, env_idx: int) -> list[str]:
+        """Return all candidate variants whose memory_decision predicates are currently satisfied."""
+        return [
+            variant
+            for variant, scope in self.variant_scopes.get(env_idx, {}).items()
+            if self.task.check_memory_decision(scope, variant)
+        ]
 
     def close(self) -> None:
         if self.env is not None:

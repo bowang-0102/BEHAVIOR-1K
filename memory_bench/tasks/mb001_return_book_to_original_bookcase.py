@@ -88,4 +88,8 @@ TASK = MemoryTask(
             "query": [["ontop", "hardback.n.01_1", "bookcase.n.01_1"]],
         },
     },
+    memory_decision={
+        "A": [["ontop", "hardback.n.01_1", "bookcase.n.01_1"]],
+        "B": [["ontop", "hardback.n.01_1", "bookcase.n.01_1"]],
+    },
 )

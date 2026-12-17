@@ -100,4 +100,11 @@ TASK = MemoryTask(
         }
         for variant in _VARIANTS
     },
+    memory_decision={
+        variant: [
+            ["ontop", "mug.n.04_1", "bookcase.n.01_1"],
+            ["ontop", "box__of__tissue.n.01_1", "bookcase.n.01_3"],
+        ]
+        for variant in _VARIANTS
+    },
 )

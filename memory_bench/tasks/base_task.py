@@ -29,6 +29,9 @@ class MemoryTask:
     init: dict[str, dict[str, list[list[Any]]]]
     goal: dict[str, dict[str, list[list[Any]]]]
 
+    # BDDL predicates indicating first commitment to a candidate variant during Query.
+    memory_decision: dict[str, list[list[Any]]] = field(default_factory=dict, kw_only=True)
+
     # Optional sampling constraints and variant bindings.
     activity_whitelists: dict[str, dict[str, dict[str, dict[str, Any]]]] = field(default_factory=dict)
     activity_variants: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
@@ -113,7 +116,10 @@ class MemoryTask:
         names = tuple(sorted(objects))
         key = (phase, segment_id, variant_id, names)
         if key not in self._compiled_conditions:
-            conditions = (self.init if phase == "init" else self.goal)[variant_id][segment_id]
+            if phase == "memory_decision":
+                conditions = self.memory_decision[variant_id]
+            else:
+                conditions = (self.init if phase == "init" else self.goal)[variant_id][segment_id]
             object_map = {}
             for name in names:
                 synset = name.rsplit("_", 1)[0]
@@ -170,3 +176,32 @@ class MemoryTask:
         """Check the segment's BDDL goal conditions against live objects."""
         compiled = self._compile_conditions("goal", segment_id, objects, variant_id)
         return self._evaluate_conditions(compiled, objects)[0]
+
+    def check_memory_decision(self, objects: Mapping[str, Any], variant_id: str) -> bool:
+        """Check whether the live scene satisfies a candidate variant's memory decision predicates."""
+        if not self.memory_decision:
+            return False
+        compiled = self._compile_conditions("memory_decision", "query", objects, variant_id)
+        return self._evaluate_conditions(compiled, objects)[0]
+
+    def variant_object_scopes(
+        self, object_scope: Mapping[str, Any], variant_id: str
+    ) -> dict[str, dict[str, Any]]:
+        """Remap the restored ground-truth Query object scope onto every candidate variant."""
+        gt_overrides = self.activity_variants.get(variant_id, {}).get(self.query_activity, self.variants[variant_id])
+        by_name = {obj.name: obj for obj in object_scope.values()}
+        inst_to_name = {role: obj.name for role, obj in object_scope.items()}
+        variant_objects = {
+            logical: inst_to_name[role]
+            for role, logical in gt_overrides.items()
+            if logical in self.variant_object_models
+        }
+        return {
+            candidate: {
+                role: by_name[name]
+                for role, name in self.bind_variant(
+                    inst_to_name, candidate, activity=self.query_activity, variant_objects=variant_objects
+                ).items()
+            }
+            for candidate in self.variants
+        }

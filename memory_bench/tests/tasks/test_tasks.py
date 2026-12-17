@@ -159,3 +159,29 @@ def test_key_instruction_requires_variant_and_explicit_instruction(variant_id, i
     with pytest.raises(KeyError, match="No Key instruction declared"):
         task.instruction_for(task.key_activities[0], variant_id)
 
+
+
+def test_all_tasks_declare_memory_decision_and_variant_scopes():
+    from types import SimpleNamespace
+    from memory_bench.tasks import ALL_TASKS, get_task
+
+    for name, task in ALL_TASKS.items():
+        assert set(task.memory_decision) == set(task.variants), f"Missing memory_decision for {name}"
+        for variant, exprs in task.memory_decision.items():
+            assert exprs, f"Empty memory_decision for {name}/{variant}"
+
+    # Verify variant_object_scopes remaps logical variant_object_models (mb005 bowl_a/bowl_b).
+    mb005 = get_task("mb005_return_bowl_and_ketchup")
+    gt_scope = {
+        "bowl.n.01_1": SimpleNamespace(name="bowl_hpqjug_1"),
+        "vessel.n.03_1": SimpleNamespace(name="bowl_npuuir_1"),
+        "bottle__of__catsup.n.01_1": SimpleNamespace(name="catsup_1"),
+        "countertop.n.01_1": SimpleNamespace(name="bar_udatjt_0"),
+        "countertop.n.01_2": SimpleNamespace(name="countertop_kelker_0"),
+        "countertop.n.01_3": SimpleNamespace(name="countertop_kelzer_0"),
+        "microwave.n.02_1": SimpleNamespace(name="microwave_abzvij_0"),
+    }
+    scopes = mb005.variant_object_scopes(gt_scope, "AS1")
+    assert scopes["AS1"]["bowl.n.01_1"].name == "bowl_hpqjug_1"
+    assert scopes["BS2"]["bowl.n.01_1"].name == "bowl_npuuir_1"
+    assert scopes["BS2"]["countertop.n.01_2"].name == "countertop_kelzer_0"

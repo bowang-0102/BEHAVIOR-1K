@@ -92,4 +92,8 @@ TASK = MemoryTask(
             ],
         },
     },
+    memory_decision={
+        "A": [["ontop", "radio_receiver.n.01_1", "cabinet.n.01_1"]],
+        "B": [["ontop", "radio_receiver.n.01_1", "coffee_table.n.01_1"]],
+    },
 )

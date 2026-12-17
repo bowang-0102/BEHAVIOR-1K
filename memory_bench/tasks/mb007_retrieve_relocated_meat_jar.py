@@ -150,4 +150,8 @@ TASK = MemoryTask(
         }
         for variant in _VARIANTS
     },
+    memory_decision={
+        variant: [["open", "cabinet.n.01_2"]]
+        for variant in _VARIANTS
+    },
 )

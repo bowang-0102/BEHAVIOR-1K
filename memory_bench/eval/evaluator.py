@@ -20,7 +20,6 @@ import omnigibson as og
 from omnigibson.eval.utils.eval_utils import seed_everything
 from omnigibson.eval.utils.obs_utils import create_video_writer, write_video
 from omnigibson.metrics import MetricBase
-from omnigibson.metrics.task_metric import compute_q_score
 from omnigibson.utils.ui_utils import create_module_logger
 
 from memory_bench.eval.dataset import EvaluationDataset, EvaluationEpisode
@@ -76,7 +75,6 @@ class EpisodeSlotState:
     episode: EvaluationEpisode | None = None
     obs: dict[str, np.ndarray] | None = None
     metrics: list[MetricBase] = field(default_factory=list)
-    initial_satisfied: list[bool] = field(default_factory=list)
     video_writer: Any = None
     active: bool = False
 
@@ -283,14 +281,22 @@ class Evaluator:
                         result = batch_results[episode.episode_id]
                         stem = self._result_stem(episode.episode_id, rollout_id)
                         write_json_atomic(results_dir / f"{stem}.json", result)
-                        q_final = result.get("q_score", {}).get("final")
+                        mem = result.get("memory_decision")
+                        if isinstance(mem, dict):
+                            if not mem["decided"]:
+                                mem_tag = "undecided"
+                            else:
+                                label = "correct" if mem["correct"] else "wrong"
+                                mem_tag = f"{label}@{mem['step']}"
+                        else:
+                            mem_tag = "n/a"
                         logger.info(
-                            "%s (rollout %d): %s (%d steps, q_score=%s)",
+                            "%s (rollout %d): %s (%d steps, mem=%s)",
                             episode.episode_id,
                             rollout_id,
                             result["end_reason"],
                             result["steps"],
-                            f"{q_final:.3f}" if q_final is not None else "n/a",
+                            mem_tag,
                         )
 
         # Summarize across the full test split and all rollouts, including results from peer GPUs or earlier runs.
@@ -305,7 +311,7 @@ class Evaluator:
             write_json_atomic(output_dir / "results.json", results)
 
         logger.info(
-            "%s: %d/%d completed, %d successes, %d errors, %d missing | sr=%s q_score=%s | results=%s",
+            "%s: %d/%d completed, %d successes, %d errors, %d missing | sr=%s mem_acc=%s (%d/%d, completion_rate=%s) | results=%s",
             dataset.task_name,
             results["completed"],
             results["expected"],
@@ -313,7 +319,10 @@ class Evaluator:
             results["errors"],
             results["missing"],
             f"{results['sr']:.3f}" if results["sr"] is not None else "n/a",
-            f"{results['q_score']:.3f}" if results["q_score"] is not None else "n/a",
+            f"{results['mem_acc']:.3f}" if results["mem_acc"] is not None else "n/a",
+            results["memory_correct"],
+            results["memory_decided"],
+            f"{results['completion_rate']:.3f}" if results["completion_rate"] is not None else "n/a",
             output_dir,
         )
 
@@ -399,7 +408,6 @@ class Evaluator:
                 if slot.env_idx not in initial_satisfied_map:
                     continue
                 slot.active = True
-                slot.initial_satisfied = initial_satisfied_map[slot.env_idx]
                 slot.metrics = env.create_metrics(slot.env_idx)
                 for metric in slot.metrics:
                     metric.reset()
@@ -459,10 +467,6 @@ class Evaluator:
                         metric_summary: dict[str, Any] = {}
                         for metric in slot.metrics:
                             metric_summary.update(metric.aggregate())
-                        if "q_score" not in metric_summary:
-                            metric_summary["q_score"] = {
-                                "final": compute_q_score(success, [now_satisfied], [slot.initial_satisfied])
-                            }
                         record.update(
                             wall_time_s=time.monotonic() - start_time,
                             status="completed",
