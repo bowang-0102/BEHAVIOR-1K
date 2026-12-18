@@ -3,7 +3,9 @@ import json
 import os
 import sys
 import traceback
+from contextlib import contextmanager
 from copy import deepcopy
+from types import SimpleNamespace
 
 import h5py
 
@@ -136,6 +138,139 @@ def _replay_rows(columns, start, stop):
             yield tuple(values[offset] for values in block)
 
 
+class _CameraIntrinsics:
+    """Present the sampled matrix to LeRobot's VisionSensor check during dataset creation."""
+
+    def __init__(self, sensor, matrix):
+        self._sensor_type = type(sensor)
+        self.intrinsic_matrix = matrix
+
+    @property
+    def __class__(self):
+        return self._sensor_type
+
+
+def _sample_camera_intrinsics(sensor, sim, physics_step, extra_renders):
+    import numpy as np
+    from omnigibson.sensors.vision_sensor import VisionSensor
+
+    try:
+        # Keep the sensor's own lazy annotator setup and its four renders.
+        params = sensor.camera_parameters
+    finally:
+        _check_camera_physics(sim, physics_step, sensor.name, extra_renders)
+
+    params = params if params is not None else {}
+    snapshot = {key: deepcopy(params.get(key)) for key in ("cameraProjection", "renderProductResolution")}
+    projection = np.asarray(snapshot["cameraProjection"])
+    resolution = np.asarray(snapshot["renderProductResolution"])
+    actual = {
+        "projection": projection.reshape(4, 4).tolist() if projection.size == 16 else projection.tolist(),
+        "resolution": resolution.tolist(),
+        "physics_step": physics_step,
+    }
+    if projection.size != 16 or resolution.shape != (2,):
+        return None, actual, None
+
+    # Use the upstream conversion with both operands from this same annotator read.
+    get_intrinsics = VisionSensor.intrinsic_matrix.fget
+    try:
+        matrix = get_intrinsics(SimpleNamespace(name=sensor.name, camera_parameters=snapshot))
+    except AssertionError as error:
+        if str(error) != f"intrinsic matrix for sensor: {sensor.name} is degenerate!":
+            raise
+        # Capture the computed K even when the original getter rejected it.
+        for frame, _ in traceback.walk_tb(error.__traceback__):
+            if frame.f_code is get_intrinsics.__code__:
+                matrix = frame.f_locals.get("K")
+                if matrix is not None:
+                    actual["K"] = matrix.tolist()
+                break
+        return None, actual, error
+
+    actual["K"] = matrix.tolist()
+    if (
+        not np.isfinite(projection).all()
+        or not np.isfinite(resolution).all()
+        or (resolution <= 0).any()
+        or not matrix.isfinite().all()
+        or (matrix.diagonal()[:2] == 0).any()
+    ):
+        return None, actual, None
+    return matrix, actual, None
+
+
+def _check_camera_physics(sim, expected_step, source, extra_renders, *, before=None):
+    step = sim.current_time_step_index
+    if step != expected_step:
+        details = f", camera_parameters_before={before}" if before is not None else ""
+        raise RuntimeError(
+            f"{source} advanced physics from step {expected_step} to {step} "
+            f"during export initialization (extra_renders={extra_renders}{details})"
+        )
+
+
+@contextmanager
+def _replay_camera_intrinsics(env, robot, sim):
+    external_sensors = getattr(env, "external_sensors", None)
+    sensor_groups = (external_sensors[0] if external_sensors else {}, getattr(robot, "sensors", {}))
+    if not any(sensor_groups):
+        yield
+        return
+
+    from omnigibson.sensors.vision_sensor import VisionSensor
+
+    physics_step = sim.current_time_step_index
+    max_extra_renders = 2
+    cameras = []
+    # Attach every camera before spending any of the shared render budget.
+    pending = [
+        (sensors, name, sensor, None, None)
+        for sensors in sensor_groups
+        for name, sensor in sensors.items()
+        if isinstance(sensor, VisionSensor)
+    ]
+    for extra_renders in range(max_extra_renders + 1):
+        if extra_renders:
+            previous = {sensor.name: before for _, _, sensor, before, _ in pending}
+            try:
+                sim.render()
+            finally:
+                _check_camera_physics(sim, physics_step, "Camera retry", extra_renders, before=previous)
+
+        unresolved = []
+        for sensors, name, sensor, before, last_degenerate in pending:
+            matrix, actual, degenerate = _sample_camera_intrinsics(sensor, sim, physics_step, extra_renders)
+            if before is not None:
+                details = {"sensor": sensor.name, "extra_renders": extra_renders, "before": before, "after": actual}
+                print(f"[Replay] Camera initialization {json.dumps(details)}", file=sys.stderr, flush=True)
+            if matrix is None:
+                unresolved.append((sensors, name, sensor, actual, degenerate or last_degenerate))
+            else:
+                cameras.append((sensors, name, sensor, _CameraIntrinsics(sensor, matrix)))
+        pending = unresolved
+        if not pending:
+            break
+
+    if pending:
+        failed = {sensor.name: actual for _, _, sensor, actual, _ in pending}
+        cause = next((error for *_, error in pending if error is not None), None)
+        raise RuntimeError(
+            f"Camera parameters still unavailable after {extra_renders} extra renders: {failed}"
+        ) from cause
+
+    # LeRobot reads intrinsics once while creating the dataset. Restore live sensor
+    # entries even if the constructor fails so subsequent observations use the originals.
+    try:
+        for sensors, name, _, sampled in cameras:
+            sensors[name] = sampled
+        yield
+    finally:
+        for sensors, name, sensor, _ in cameras:
+            sensors[name] = sensor
+        _check_camera_physics(sim, physics_step, "LeRobot exporter", extra_renders)
+
+
 def replay_episode(session, recipe):
     """Render recorded pre-action states and export observations with their original actions."""
     import omnigibson as og
@@ -217,16 +352,18 @@ def replay_episode(session, recipe):
                 )
 
         # LeRobot assigns consecutive indices even when replaying a single source instance.
-        exporter = LeRobotDataWrapper(
-            env=env,
-            output_path=session.session_id,
-            root_dir=str(session.paths.export_dir.parent),
-            overwrite=False,
-            only_successes=False,
-            flush_every_n_traj=1,
-            robot_type=proprio_model,
-            task_name=annotation["task"],
-        )
+        with _replay_camera_intrinsics(env, robot, og.sim):
+            exporter = LeRobotDataWrapper(
+                env=env,
+                output_path=session.session_id,
+                root_dir=str(session.paths.export_dir.parent),
+                overwrite=False,
+                only_successes=False,
+                flush_every_n_traj=1,
+                robot_type=proprio_model,
+                task_name=annotation["task"],
+            )
+
         episode_index = exporter.dataset.meta.total_episodes
         if exporter.fps != output["fps"]:
             raise ValueError("Live export frequency differs from recipe")
