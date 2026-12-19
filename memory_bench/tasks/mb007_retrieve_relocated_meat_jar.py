@@ -34,19 +34,18 @@ TASK = MemoryTask(
     intervent_activities=("outfit_a_basic_toolbox", "bringing_water"),
     query_activity="mb_retrieve_relocated_meat_jar",
     query_instruction=(
-        "Retrieve the jar of meat you stored earlier and place it on the bar, "
-        "keeping the lid closed and the sausage inside, then close all cabinet doors."
+    "Put the jar containing the sausage on the bar and close the cabinet door."
     ),
     key_instructions={
         variant: {
             "mb_can_and_store_meat": (
-                f"Retrieve the empty jar from {_CABINETS[variant[0]][1]}, "
+                f"Take the empty jar from {_CABINETS[variant[0]][1]}, "
                 "put the cooked sausage from the cutting board into it and close the lid, "
                 "then return the jar to the same cabinet and close all cabinet doors."
             ),
             "mb_relocate_meat_jar": (
-                f"Move the jar of meat from its current cabinet into {_CABINETS[variant[1]][1]}, "
-                "keeping the lid closed and the sausage inside, then close all cabinet doors."
+                f"Move the jar containing the sausage to {_CABINETS[variant[1]][1]} "
+                "and close all cabinet doors."
             ),
         }
         for variant in _VARIANTS

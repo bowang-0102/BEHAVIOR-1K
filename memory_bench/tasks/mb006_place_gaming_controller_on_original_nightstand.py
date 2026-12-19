@@ -27,8 +27,7 @@ TASK = MemoryTask(
     intervent_activities=("organizing_art_supplies", "re_shelving_library_books"),
     query_activity="mb_place_gaming_controller_on_original_nightstand",
     query_instruction=(
-        "Retrieve the gaming controller from the storage box on the footstool and return it to the top "
-        "of the nightstand you originally took it from."
+    "Put the gaming controller back where you first picked it up."
     ),
     key_instructions={
         variant: {
