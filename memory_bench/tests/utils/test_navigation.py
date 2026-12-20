@@ -830,7 +830,7 @@ def test_navigation_escapes_blocked_endpoint_within_radius(navigation_scene, blo
     state = navigation_scene
     if blocked_end == "source":
         state.grid[199:202, 199:202] = 0
-        state.path = np.asarray([[0.06, 0.0], [1.0, 0.0]])
+        state.path = np.asarray([[-0.04, 0.0], [-0.04, 0.06], [0.06, 0.06], [1.0, 0.0]])
     else:
         state.grid[199:202, 249:252] = 0
         state.path = np.asarray([[0.0, 0.0], [0.94, 0.0]])
@@ -879,3 +879,105 @@ def test_initial_turn_stall_raises_initial_turn_stall_error(navigation_scene):
             state.step,
             max_steps_per_waypoint=15,
         )
+
+
+def test_disk_occupancy_map_uses_true_vertex_radius_for_asymmetric_base(monkeypatch):
+    from memory_bench.utils.navigation import navigation_map
+
+    monkeypatch.setitem(sys.modules, "omnigibson.utils.constants", SimpleNamespace(GROUND_CATEGORIES={"floors"}))
+    traversability = SimpleNamespace(
+        map_resolution=0.02, map_size=100, floor_heights=[0.0],
+        floor_map=[th.full((100, 100), 255, dtype=th.uint8)], trav_map_with_objects=False,
+    )
+    # Asymmetric triangular base: short in +x (+0.20m), long in -x (-0.40m), max true vertex radius = 0.40m.
+    # Its AABB corners would give sqrt(0.40^2 + 0.34^2) = 0.525m, which is much larger than the true disk.
+    verts = th.tensor(
+        [
+            [0.20, 0.00, 0.05],
+            [-0.40, 0.00, 0.05],
+            [0.18, 0.34, 0.05],
+            [0.18, -0.34, 0.05],
+            [0.20, 0.00, 0.35],
+            [-0.40, 0.00, 0.35],
+        ],
+        dtype=th.float32,
+    )
+    robot = SimpleNamespace(
+        get_position_orientation=lambda: (th.zeros(3), th.tensor([0.0, 0.0, 0.0, 1.0])),
+        links={"base": SimpleNamespace(collision_meshes={"base": SimpleNamespace(points_in_world_frame=verts)})},
+    )
+    # Obstacle at x in [0.0, 0.02]: cell col 50.
+    obstacle = SimpleNamespace(
+        category="coffee_table",
+        links={"base_link": SimpleNamespace(collision_meshes={"top": SimpleNamespace(aabb=(
+            th.tensor([0.0, -0.5, 0.02]), th.tensor([0.02, 0.5, 0.35]),
+        ))})},
+    )
+    scene = SimpleNamespace(trav_map=traversability, objects=[robot, obstacle])
+    planning, _ = navigation_map.build_occupancy_map(scene, robot, 0, clearance_margin=0.01)
+    # Must block 0.30m ahead of obstacle (would collide on in-place turn even though front is only 0.20m).
+    assert planning[50, 35] == 0
+    # Must stay free at 0.44m (true radius 0.40 + 0.01 = 0.41m, not inflated AABB corner 0.525m).
+    assert planning[50, 28] != 0
+
+
+def test_source_escape_retreats_with_locked_yaw_before_turning(navigation_scene):
+    state = navigation_scene
+    state.robot.yaw = 0.0
+    # Obstacle right in front (+x) of the robot blocks rotation at start (0, 0) up to x = -0.06m.
+    state.grid[195:206, 198:210] = 0
+    state.path = np.asarray([[-0.08, 0.0], [-0.50, 0.0]])
+    result = navigation.drive_to_pose(
+        state.env,
+        state.robot,
+        {"position": [-0.50, 0.0, 0.0], "orientation": [0.0, 0.0, 1.0, 0.0]},
+        state.step,
+        endpoint_escape_radius=0.2,
+    )
+    assert result["position_error"] <= 0.02
+    assert result["yaw_error"] <= 0.05
+    # Verify the robot backed out to x <= -0.05 before rotating away from yaw = 0.
+    positions = np.asarray(state.positions)
+    yaws = np.asarray(state.yaws)
+    first_turn = np.flatnonzero(np.abs(yaws) > 0.1)
+    assert len(first_turn) > 0
+    assert positions[first_turn[0], 0] <= -0.044
+    assert np.all(np.asarray(state.actions)[:, 1] == 0)
+
+
+def test_target_dock_aligns_yaw_before_final_translation(navigation_scene):
+    state = navigation_scene
+    state.robot.yaw = 0.0
+    # Target (1.0, 0.0) facing +y (pi/2) sits inside a rotation-blocked pocket at y >= -0.04 (row 198).
+    state.grid[198:205, 245:256] = 0
+    state.path = np.asarray([[0.0, 0.0], [1.0, -0.06]])
+    target_ori = [0.0, 0.0, float(np.sin(np.pi / 4)), float(np.cos(np.pi / 4))]
+    result = navigation.drive_to_pose(
+        state.env,
+        state.robot,
+        {"position": [1.0, 0.0, 0.0], "orientation": target_ori},
+        state.step,
+        endpoint_escape_radius=0.2,
+    )
+    assert result["position_error"] <= 0.02
+    assert result["yaw_error"] <= 0.05
+    # Before crossing into the blocked pocket (y > -0.04), yaw must already be aligned near pi/2.
+    positions = np.asarray(state.positions)
+    yaws = np.asarray(state.yaws)
+    entered_pocket = np.flatnonzero((positions[:, 0] > 0.9) & (positions[:, 1] > -0.04))
+    assert len(entered_pocket) > 0
+    assert abs(yaws[entered_pocket[0]] - np.pi / 2) <= 0.1
+    assert np.all(np.asarray(state.actions)[:, 1] == 0)
+
+
+def test_center_path_cells_nudges_route_away_from_obstacle_wall():
+    from memory_bench.utils.navigation.navigation_map import center_path_cells
+
+    grid = np.full((25, 25), 255, dtype=np.uint8)
+    grid[:, :5] = 0  # Wall on the left (cols 0..4).
+    # Raw A* path hugs the wall along col 5.
+    raw = np.asarray([[2, 5], [6, 5], [10, 5], [14, 5], [18, 5], [22, 5]], dtype=int)
+    centered, dist_map = center_path_cells(raw, grid, resolution=0.02, target_clearance=0.12)
+    assert tuple(centered[0]) == (2, 5) and tuple(centered[-1]) == (22, 5)
+    assert np.all(centered[1:-1, 1] > 5)
+    assert float(dist_map[centered[2, 0], centered[2, 1]]) > float(dist_map[10, 5])

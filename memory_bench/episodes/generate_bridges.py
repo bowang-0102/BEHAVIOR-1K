@@ -346,7 +346,7 @@ def _record_bridge(
                 linear_speed=float(session.bridge.get("max_base_linear_velocity", 0.2)),
                 angular_speed=float(session.bridge.get("max_base_angular_velocity", 0.5)),
                 collision_check=False,
-                endpoint_escape_radius=0.35,
+                endpoint_escape_radius=0.45,
                 frame_count=lambda: len(wrapper.current_traj_history) - 1,
             )
         except InitialTurnStallError as error:
