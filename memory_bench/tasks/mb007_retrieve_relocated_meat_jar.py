@@ -22,10 +22,10 @@ TASK = MemoryTask(
     task_name="mb007_retrieve_relocated_meat_jar",
     scene_model="house_single_floor",
     room_types=("kitchen",),
-    # Use a narrower jar with room for the sausage; retain can_meat's sausage and cutting board.
+    # Shorter, slightly wider jar (body ~8.6 cm for 10 cm gripper) with a smaller sausage so it fits upright and stays stabler.
     whitelist={
-        "hinged_jar.n.01": {"hinged_jar": {"jnjtrl": [0.115, 0.09, 0.18]}},
-        "bratwurst.n.01": {"bratwurst": {"pqfrrn": [0.1148, 0.0570, 0.0203]}},
+        "hinged_jar.n.01": {"hinged_jar": {"jnjtrl": [0.125, 0.096, 0.135]}},
+        "bratwurst.n.01": {"bratwurst": {"pqfrrn": [0.085, 0.042, 0.015]}},
         "chopping_board.n.01": {"cutting_board": {"jfrbuz": [0.5141, 0.3012, 0.0254]}},
         "countertop.n.01": {"bar": {"udatjt": None}, "countertop": {"kelker": None}},
         "cabinet.n.01": {"top_cabinet": {"lkxmne": None}},
