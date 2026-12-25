@@ -64,6 +64,10 @@ class WebsocketPolicy:
     def prepare_history(self, histories: Sequence[dict | None]) -> None:
         self.client.prepare_history(histories)
 
+    @property
+    def has_pending_action(self) -> bool:
+        return self.client.has_pending_action
+
     def act(self, obs: dict, instruction: str | None = None) -> np.ndarray:
         return self.client.act(obs, instruction)
 

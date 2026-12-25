@@ -81,6 +81,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--video-fps", type=int, default=30, help="Frame rate for saved rollout videos (default: 30).")
     parser.add_argument(
+        "--render-stride",
+        type=int,
+        default=1,
+        help="Render every N simulation steps (e.g. 3 for 10fps, 5 for 6fps); always renders before policy inference (default: 1).",
+    )
+    parser.add_argument(
         "--headless",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -101,6 +107,8 @@ def parse_args(parser: argparse.ArgumentParser | None = None) -> argparse.Namesp
         parser.error("--action-chunk-size must be >= 1")
     if args.video_fps < 1:
         parser.error("--video-fps must be >= 1")
+    if args.render_stride < 1:
+        parser.error("--render-stride must be >= 1")
     if args.instance_indices is not None and len(set(args.instance_indices)) != len(args.instance_indices):
         parser.error(f"--instance-indices must not contain duplicates: {args.instance_indices}")
     return args
@@ -136,6 +144,7 @@ def main() -> None:
         seed=args.seed,
         write_video=args.write_video,
         video_fps=args.video_fps,
+        render_stride=args.render_stride,
     )
 
     with Evaluator(dataset, policy, config) as evaluator:

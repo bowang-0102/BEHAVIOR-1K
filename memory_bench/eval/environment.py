@@ -320,12 +320,31 @@ class MemoryEnvironment:
         obs_list, _ = self.env.get_obs()
         return [format_policy_observation(obs) for obs in obs_list]
 
-    def step(self, actions: np.ndarray | th.Tensor) -> list[dict[str, np.ndarray]]:
+    def step(
+        self,
+        actions: np.ndarray | th.Tensor,
+        *,
+        render: bool = True,
+        n_render_iterations: int = 1,
+    ) -> list[dict[str, np.ndarray]] | None:
         """Step all logical environments together with a ``(num_envs, 23)`` action batch."""
         action_tensor = th.as_tensor(actions, dtype=th.float32)
+        if not render:
+            for env_idx, scene in enumerate(self.env.scenes):
+                (robot,) = scene.robots
+                robot.apply_action(action_tensor[env_idx])
+            prev_render_on_step = og.sim._render_on_step
+            og.sim._render_on_step = False
+            try:
+                og.sim.step()
+            finally:
+                og.sim._render_on_step = prev_render_on_step
+            return None
+
+        og.sim._render_on_step = True
         obs_list, _, _, _, _ = self.env.step(
             action_tensor,
-            n_render_iterations=self.render_config["n_render_iterations"],
+            n_render_iterations=n_render_iterations,
         )
         return [format_policy_observation(obs) for obs in obs_list]
 

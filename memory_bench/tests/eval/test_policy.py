@@ -126,3 +126,26 @@ def test_websocket_client_waits_for_healthz_and_handles_string_errors(monkeypatc
     with pytest.raises(RuntimeError, match="Policy reset: server crashed"):
         policy.reset(seed=0, num_envs=1)
 
+
+
+def test_websocket_policy_has_pending_action_transitions(monkeypatch):
+    monkeypatch.setattr("memory_bench.eval.utils.network_utils.WebsocketPolicyClient._connect", lambda self: None)
+    policy = WebsocketPolicy("localhost", 8000, action_chunk_size=3)
+    chunk = np.zeros((1, 3, ACTION_DIM), dtype=np.float32)
+    monkeypatch.setattr(
+        policy.client,
+        "_request",
+        Mock(side_effect=[{"reset": True}, {"action": chunk[:, 0, :], "action_chunk": chunk}, {"reset": True}]),
+    )
+
+    assert not policy.has_pending_action
+    policy.reset(seed=0, num_envs=1)
+    assert not policy.has_pending_action
+    policy.act({})
+    assert policy.has_pending_action
+    policy.act({})
+    assert policy.has_pending_action
+    policy.act({})
+    assert not policy.has_pending_action
+    policy.reset(seed=1, num_envs=1)
+    assert not policy.has_pending_action

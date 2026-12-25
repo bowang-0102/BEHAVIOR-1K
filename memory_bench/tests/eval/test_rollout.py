@@ -611,3 +611,119 @@ def test_memory_task_metric_locks_first_commitment(monkeypatch):
         metric.step(action=None, obs={}, reward=0.0, terminated=False, truncated=False, info={})
     agg2 = metric.aggregate()
     assert agg2["memory_decision"] == {"decided": True, "correct": True, "step": 1}
+
+
+def test_render_stride_skips_stack_and_forces_policy_boundary_render(tmp_path, monkeypatch):
+    from fractions import Fraction
+
+    class _ChunkPolicy:
+        def __init__(self, chunk_size: int):
+            self.chunk_size = chunk_size
+            self.remaining = 0
+            self.obs_seen = []
+
+        @property
+        def has_pending_action(self) -> bool:
+            return self.remaining > 0
+
+        def reset(self, seed=0, num_envs=1):
+            self.remaining = 0
+
+        def prepare_history(self, histories):
+            pass
+
+        def act(self, obs, instruction=None):
+            self.obs_seen.append(obs)
+            if self.remaining == 0:
+                self.remaining = self.chunk_size - 1
+            else:
+                self.remaining -= 1
+            return np.zeros((1, ACTION_DIM), dtype=np.float32)
+
+    episode = EvaluationEpisode(
+        episode_id="ep_0",
+        variant_id="A",
+        query_start_frame=0,
+        query_start_scene_file=tmp_path / "missing.json",
+        history={},
+    )
+    dataset = EvaluationDataset(
+        task_name="task_a",
+        root=tmp_path,
+        instruction="go",
+        max_steps=6,
+        episodes=[episode],
+    )
+    policy = _ChunkPolicy(chunk_size=5)
+    config = EvalConfig(output_dir=tmp_path, num_envs=1, write_video=True, video_fps=30, render_stride=3)
+    ev = evaluator.Evaluator(dataset, policy, config)
+
+    env = Mock()
+    env.num_envs = 1
+    env.restore_batch.return_value = ({0: [False]}, {})
+    env.initial_observations.return_value = [_dummy_obs(0.0)]
+    env.create_metrics.return_value = [_FakeMetric({"done": True})]
+    env.goal_satisfaction.return_value = [False]
+    step_calls = []
+
+    def fake_step(actions, *, render=True, n_render_iterations=1):
+        step_calls.append((render, n_render_iterations))
+        return None if not render else [_dummy_obs(float(len(step_calls)))]
+
+    env.step.side_effect = fake_step
+
+    created_writers = []
+    written_frames = []
+    monkeypatch.setattr(evaluator, "seed_everything", lambda seed: None)
+    monkeypatch.setattr(
+        evaluator,
+        "create_video_writer",
+        lambda **kwargs: created_writers.append(kwargs) or "writer",
+    )
+    monkeypatch.setattr(evaluator, "_write_composite_video_frame", lambda obs, w: written_frames.append(obs["observation.state"][0]))
+    monkeypatch.setattr(evaluator, "_close_video_writer", lambda slot: None)
+
+    results = ev.rollout_batch([episode], env, snapshots={"ep_0": _fake_snapshot()}, video_dir=tmp_path)
+    assert results["ep_0"]["status"] == "completed"
+    assert results["ep_0"]["steps"] == 6
+
+    # Cached chunk steps (1, 2, 3, 4) skip _stack_observations; policy steps (0, 5) get full obs.
+    assert "observation.state" in policy.obs_seen[0]
+    for cached_idx in (1, 2, 3, 4):
+        assert policy.obs_seen[cached_idx] == {"step": cached_idx}
+    assert "observation.state" in policy.obs_seen[5]
+    assert float(policy.obs_seen[5]["observation.state"][0, 0]) == 5.0
+
+    # Schedule for chunk=5, stride=3 over 6 steps:
+    # step 0 -> render=False; step 1 -> render=False; step 2 (stride) -> (True, 1);
+    # step 3 -> render=False; step 4 (before policy step 5, prev_rendered=False) -> (True, 2);
+    # step 5 (stride) -> (True, 1).
+    assert step_calls == [
+        (False, 1),
+        (False, 1),
+        (True, 1),
+        (False, 1),
+        (True, 2),
+        (True, 1),
+    ]
+    assert created_writers[0]["rate"] == 10
+    assert written_frames == [3.0, 6.0]
+
+    # Non-divisible video_fps uses exact Fraction rate.
+    cfg_frac = EvalConfig(output_dir=tmp_path, video_fps=30, render_stride=4)
+    ev_frac = evaluator.Evaluator(dataset, _ChunkPolicy(chunk_size=1), cfg_frac)
+    created_writers.clear()
+    ev_frac.rollout_batch([episode], env, snapshots={"ep_0": _fake_snapshot()}, video_dir=tmp_path)
+    assert created_writers[0]["rate"] == Fraction(30, 4)
+
+
+def test_cli_validates_render_stride(monkeypatch):
+    from memory_bench.eval import eval as eval_cli
+
+    monkeypatch.setattr(sys, "argv", ["run", "--task-name", "t", "--render-stride", "0"])
+    with pytest.raises(SystemExit):
+        eval_cli.parse_args()
+
+    monkeypatch.setattr(sys, "argv", ["run", "--task-name", "t", "--render-stride", "5"])
+    args = eval_cli.parse_args()
+    assert args.render_stride == 5

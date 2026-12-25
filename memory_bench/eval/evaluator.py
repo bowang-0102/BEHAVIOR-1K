@@ -8,6 +8,7 @@ import traceback
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from signal import SIGINT, signal
 from typing import Any
@@ -44,6 +45,7 @@ class EvalConfig:
     seed: int = 0
     write_video: bool = False
     video_fps: int = 30
+    render_stride: int = 1
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
@@ -53,6 +55,8 @@ class EvalConfig:
             raise ValueError(f"num_rollouts must be >= 1, got {self.num_rollouts}")
         if self.video_fps < 1:
             raise ValueError(f"video_fps must be >= 1, got {self.video_fps}")
+        if self.render_stride < 1:
+            raise ValueError(f"render_stride must be >= 1, got {self.render_stride}")
 
 
 @contextmanager
@@ -187,6 +191,8 @@ class Evaluator:
         }
         if isinstance(self.policy, WebsocketPolicy) and self.policy.action_chunk_size > 1:
             run_config["action_chunk_size"] = self.policy.action_chunk_size
+        if self.config.render_stride > 1:
+            run_config["render_stride"] = self.config.render_stride
         return run_config
 
     def _result_stem(self, episode_id: str, rollout_id: int) -> str:
@@ -414,21 +420,28 @@ class Evaluator:
                 if video_dir is not None and slot.episode is not None:
                     video_stem = self._result_stem(slot.episode.episode_id, rollout_id)
                     video_path = str(video_dir / f"{video_stem}.mp4")
+                    effective_video_fps = (
+                        self.config.video_fps // self.config.render_stride
+                        if self.config.video_fps % self.config.render_stride == 0
+                        else Fraction(self.config.video_fps, self.config.render_stride)
+                    )
                     slot.video_writer = create_video_writer(
                         fpath=video_path,
                         resolution=(448, 672),
-                        rate=self.config.video_fps,
+                        rate=effective_video_fps,
                     )
 
             # History preparation and scene restoration are outside the measured policy interaction.
             start_time = time.monotonic()
+            prev_rendered = True
             for step in range(max_steps):
                 active_slots = [slot for slot in slots if slot.active]
                 if not active_slots:
                     break
 
                 stage = "act"
-                batched_obs = _stack_observations(slots, step)
+                needs_policy_obs = not getattr(self.policy, "has_pending_action", False)
+                batched_obs = _stack_observations(slots, step) if needs_policy_obs else {"step": step}
                 raw_actions = self.policy.act(batched_obs, self.dataset.instruction)
                 actions = as_action(raw_actions, batch_size=num_envs)
 
@@ -437,10 +450,23 @@ class Evaluator:
                 for slot in active_slots:
                     step_actions[slot.env_idx] = actions[slot.env_idx]
 
+                next_needs_policy_obs = not getattr(self.policy, "has_pending_action", False)
+                hit_stride = (step + 1) % self.config.render_stride == 0
+                should_render = self.config.render_stride == 1 or hit_stride or next_needs_policy_obs
+                step_render_iters = 2 if (self.config.render_stride > 1 and next_needs_policy_obs and not prev_rendered) else 1
+
                 stage = "step"
-                obs_list = env.step(step_actions)
+                if not should_render:
+                    obs_list = env.step(step_actions, render=False)
+                elif step_render_iters != 1:
+                    obs_list = env.step(step_actions, n_render_iterations=step_render_iters)
+                else:
+                    obs_list = env.step(step_actions)
+                prev_rendered = should_render
+
                 for slot in active_slots:
-                    slot.obs = obs_list[slot.env_idx]
+                    if obs_list is not None:
+                        slot.obs = obs_list[slot.env_idx]
                     now_satisfied = env.goal_satisfaction(slot.env_idx)
                     success = all(now_satisfied)
                     reached_limit = step + 1 >= max_steps
@@ -454,7 +480,7 @@ class Evaluator:
                             truncated=reached_limit and not success,
                             info={},
                         )
-                    if slot.video_writer is not None:
+                    if slot.video_writer is not None and hit_stride and obs_list is not None:
                         _write_composite_video_frame(slot.obs, slot.video_writer)
 
                     assert slot.episode is not None

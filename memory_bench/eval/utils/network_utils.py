@@ -144,6 +144,11 @@ class WebsocketPolicyClient:
                 self.close()
                 raise
 
+    @property
+    def has_pending_action(self) -> bool:
+        """Whether the next act() call will be served from the cached action chunk without needing obs."""
+        return bool(self._pending_actions)
+
     def close(self) -> None:
         if self.socket is not None:
             self.socket.close()
