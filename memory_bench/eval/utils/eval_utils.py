@@ -76,14 +76,14 @@ def format_policy_observation(raw_obs: dict[str, Any]) -> dict[str, np.ndarray]:
             state = tensor.detach().cpu().numpy() if hasattr(tensor, "detach") else np.asarray(tensor)
             if state.shape != (PROPRIOCEPTION_DIM,) or not np.isfinite(state).all():
                 raise ValueError(f"Unexpected online proprioception shape={state.shape}")
-            obs["observation.state"] = state.astype(np.float32)
+            obs["observation.state"] = state.astype(np.float32, copy=False)
         elif key.endswith("::rgb"):
             # Strip the robot prefix from the simulator sensor name to match the history keys.
             sensor_name = key.split("::")[-2]
             camera_name = "_".join(sensor_name.split(":")[-3:]).lower()
             image_size = CAMERA_IMAGE_SIZES[camera_name]
             rgb_src = tensor[..., :3].detach().cpu().numpy() if hasattr(tensor, "detach") else np.asarray(tensor)[..., :3]
-            rgb = rgb_src.copy()
+            rgb = np.ascontiguousarray(rgb_src)
             if rgb.shape != (image_size, image_size, 3) or rgb.dtype != np.uint8:
                 raise ValueError(f"Unexpected online RGB stream {camera_name}: shape={rgb.shape}, dtype={rgb.dtype}")
             obs[f"observation.rgb.{camera_name}"] = rgb

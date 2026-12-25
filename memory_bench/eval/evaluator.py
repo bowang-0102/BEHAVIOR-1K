@@ -111,6 +111,11 @@ def _stack_observations(slots: Sequence[EpisodeSlotState], step: int) -> dict[st
     """Stack per-slot observations along batch dimension 0, preserving fixed batch shape."""
     reference = next(slot.obs for slot in slots if slot.obs is not None)
     batched: dict[str, Any] = {"step": step}
+    if len(slots) == 1:
+        slot_obs = slots[0].obs
+        for key in reference:
+            batched[key] = slot_obs[key][None]
+        return batched
     for key in reference:
         batched[key] = np.stack([slot.obs[key] for slot in slots], axis=0)
     return batched

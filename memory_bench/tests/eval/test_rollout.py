@@ -727,3 +727,29 @@ def test_cli_validates_render_stride(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["run", "--task-name", "t", "--render-stride", "5"])
     args = eval_cli.parse_args()
     assert args.render_stride == 5
+
+
+def test_observation_formatting_and_single_slot_stack_avoid_copies():
+    from memory_bench.eval.utils.eval_utils import format_policy_observation
+
+    raw_contig = {"robot::proprio": np.zeros((61,), dtype=np.float32)}
+    raw_rgba = {"robot::proprio": np.zeros((61,), dtype=np.float32)}
+    for cam, size in CAMERA_IMAGE_SIZES.items():
+        raw_contig[f"robot::{cam}::rgb"] = np.zeros((size, size, 3), dtype=np.uint8)
+        raw_rgba[f"robot::{cam}::rgb"] = np.zeros((size, size, 4), dtype=np.uint8)
+
+    obs_contig = format_policy_observation(raw_contig)
+    obs_rgba = format_policy_observation(raw_rgba)
+    assert np.shares_memory(obs_contig["observation.state"], raw_contig["robot::proprio"])
+    for cam in CAMERA_IMAGE_SIZES:
+        assert obs_contig[f"observation.rgb.{cam}"].flags["C_CONTIGUOUS"]
+        assert np.shares_memory(obs_contig[f"observation.rgb.{cam}"], raw_contig[f"robot::{cam}::rgb"])
+        assert obs_rgba[f"observation.rgb.{cam}"].flags["C_CONTIGUOUS"]
+        assert not np.shares_memory(obs_rgba[f"observation.rgb.{cam}"], raw_rgba[f"robot::{cam}::rgb"])
+
+    slot = evaluator.EpisodeSlotState(env_idx=0, obs=obs_contig)
+    batched = evaluator._stack_observations([slot], step=7)
+    assert batched["step"] == 7
+    for key, arr in obs_contig.items():
+        assert batched[key].shape == (1, *arr.shape)
+        assert np.shares_memory(batched[key], arr)
