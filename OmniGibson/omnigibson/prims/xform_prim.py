@@ -99,8 +99,7 @@ class XFormPrim(BasePrim):
         super().remove()
 
     def _set_xform_properties(self):
-        current_position, current_orientation = self.get_position_orientation()
-        properties_to_remove = [
+        properties_to_remove = {
             "xformOp:rotateX",
             "xformOp:rotateXZY",
             "xformOp:rotateY",
@@ -111,9 +110,22 @@ class XFormPrim(BasePrim):
             "xformOp:rotateZXY",
             "xformOp:rotateXYZ",
             "xformOp:transform",
-        ]
-        prop_names = self.prim.GetPropertyNames()
+        }
+        prop_names = set(self.prim.GetPropertyNames())
         xformable = lazy.pxr.UsdGeom.Xformable(self.prim)
+        op_order = [op.GetOpName() for op in xformable.GetOrderedXformOps()]
+        if (
+            op_order == ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+            and not (prop_names & properties_to_remove)
+            and self._prim.GetAttribute("xformOp:scale").Get() is not None
+            and self._prim.GetAttribute("xformOp:translate").Get() is not None
+            and self._prim.GetAttribute("xformOp:orient").Get() is not None
+        ):
+            return
+
+        local_mat = xformable.GetLocalTransformation()
+        local_pos = local_mat.ExtractTranslation()
+        local_quat = local_mat.RemoveScaleShear().ExtractRotationQuat()
 
         with og.sim.editing_usd():
             xformable.ClearXformOpOrder()
@@ -144,16 +156,22 @@ class XFormPrim(BasePrim):
                 xform_op_rot = lazy.pxr.UsdGeom.XformOp(self._prim.GetAttribute("xformOp:orient"))
             xformable.SetXformOpOrder([xform_op_translate, xform_op_rot, xform_op_scale])
 
-        # This creates its own editing_usd context.
-        XFormPrim.set_position_orientation(self, position=current_position, orientation=current_orientation)
-        new_position, new_orientation = self.get_position_orientation()
-        r1 = T.quat2mat(current_orientation)
-        r2 = T.quat2mat(new_orientation)
-        # Make sure setting is done correctly
-        assert th.allclose(new_position, current_position, atol=1e-4) and th.allclose(r1, r2, atol=1e-3), (
-            f"{self.prim_path}: old_pos: {current_position}, new_pos: {new_position}, "
-            f"old_orn: {current_orientation}, new_orn: {new_orientation}"
-        )
+            translate_attr = self._prim.GetAttribute("xformOp:translate")
+            if translate_attr.GetTypeName() == "float3":
+                translate_attr.Set(lazy.pxr.Gf.Vec3f(*local_pos))
+            else:
+                translate_attr.Set(lazy.pxr.Gf.Vec3d(*local_pos))
+
+            orient_attr = self._prim.GetAttribute("xformOp:orient")
+            if orient_attr.GetTypeName() == "quatf":
+                orient_attr.Set(lazy.pxr.Gf.Quatf(local_quat.GetReal(), *local_quat.GetImaginary()))
+            else:
+                orient_attr.Set(lazy.pxr.Gf.Quatd(local_quat.GetReal(), *local_quat.GetImaginary()))
+
+        if og.sim._defer_fabric_sync > 0:
+            og.sim._fabric_xforms_dirty = True
+        else:
+            og.sim.fabric_hierarchy.update_world_xforms()
 
     @property
     def _collision_filter_api(self):
@@ -232,19 +250,23 @@ class XFormPrim(BasePrim):
         position = lazy.pxr.Gf.Vec3d(*position.tolist())
         if "xformOp:translate" not in properties:
             logger.error("Translate property needs to be set for {} before setting its position".format(self.name))
-        self.set_attribute("xformOp:translate", position)
+        translate_op = self._prim.GetAttribute("xformOp:translate")
         orientation = orientation[[3, 0, 1, 2]].tolist()
         if "xformOp:orient" not in properties:
             logger.error("Orient property needs to be set for {} before setting its orientation".format(self.name))
-        xform_op = self._prim.GetAttribute("xformOp:orient")
-        if xform_op.GetTypeName() == "quatf":
+        orient_op = self._prim.GetAttribute("xformOp:orient")
+        if orient_op.GetTypeName() == "quatf":
             rotq = lazy.pxr.Gf.Quatf(*orientation)
         else:
             rotq = lazy.pxr.Gf.Quatd(*orientation)
         with og.sim.editing_usd():
-            xform_op.Set(rotq)
+            translate_op.Set(position)
+            orient_op.Set(rotq)
 
-        og.sim.fabric_hierarchy.update_world_xforms()
+        if og.sim._defer_fabric_sync > 0:
+            og.sim._fabric_xforms_dirty = True
+        else:
+            og.sim.fabric_hierarchy.update_world_xforms()
 
         # Tensorized state caches (AABB / Touching / Adjacency / ...) read from pose tensors
         # that are now one frame behind. Flag them as stale so the next state read forces a

@@ -208,6 +208,7 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
         # TODO: Super hacky, think of a better way to preserve this info
         # Update init info for this
         self._init_info["args"]["name"] = self.name
+        self._prepared_usd_path = None
 
     def _prepare_to_load(self):
         """Prepare to load the USD by decrypting, correcting paths, checking hashes, and
@@ -374,21 +375,20 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
         This is useful for pre-compiling scene USDs, speeding up load times especially for parallel envs.
         """
         # The /World in the scene USD will be mapped to /World/scene_i in Isaac Sim.
-        usd_path = self._prepare_to_load()
+        self._prepared_usd_path = self._prepare_to_load()
         prim_path = "/World" + self._relative_prim_path
         prim = stage.GetPrimAtPath(prim_path)
         assert not prim.IsValid(), f"Prim path {prim_path} already exists in the stage!"
         prim = stage.DefinePrim(prim_path, "Xform")
-        assert prim.GetReferences().AddReference(usd_path)
+        assert prim.GetReferences().AddReference(self._prepared_usd_path)
 
     def _load(self):
         return add_asset_to_stage(asset_path=self._prepared_usd_path, prim_path=self.prim_path)
 
     def load(self, scene):
-        # Always run _prepare_to_load (which calls _preapply_articulation_root) so that
-        # _load_config["kinematic_only"] and _load_config["scale"] are set correctly before
-        # _post_load runs, even when the prim already exists in the stage (e.g. from prebuild).
-        self._prepared_usd_path = self._prepare_to_load()
+        # Reuse the prepared USD and metadata computed during prebuild() when available.
+        if self._prepared_usd_path is None:
+            self._prepared_usd_path = self._prepare_to_load()
         prim = super().load(scene)
         log.info(f"Loaded {self.name} at {self.prim_path}")
         return prim

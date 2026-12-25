@@ -53,6 +53,7 @@ REGISTERED_SCENES = dict()
 
 # Prebuilt USDs that are cached per scene file to speed things up.
 PREBUILT_USDS = dict()
+PREBUILT_OBJ_METADATA = dict()
 
 
 class Scene(Serializable, Registerable, Recreatable, ABC):
@@ -301,13 +302,38 @@ class Scene(Serializable, Registerable, Recreatable, ABC):
             stage.SetDefaultPrim(world_prim)
 
             # Iterate through all objects and add them to the stage
+            obj_metadata = {}
             for obj_name, obj in self._init_objs.items():
                 obj.prebuild(stage)
+                prepared_usd_path = getattr(obj, "_prepared_usd_path", None)
+                if prepared_usd_path is not None:
+                    scale = obj._load_config.get("scale", None)
+                    obj_metadata[obj_name] = (
+                        prepared_usd_path,
+                        obj._relative_prim_path,
+                        scale.clone() if isinstance(scale, th.Tensor) else scale,
+                        obj._load_config.get("kinematic_only", None),
+                    )
 
             stage.Save()
             del stage
 
             PREBUILT_USDS[scene_file_path] = usd_path
+            PREBUILT_OBJ_METADATA[scene_file_path] = obj_metadata
+        elif scene_file_path in PREBUILT_OBJ_METADATA:
+            for obj_name, (
+                prepared_usd_path,
+                relative_prim_path,
+                scale,
+                kinematic_only,
+            ) in PREBUILT_OBJ_METADATA[scene_file_path].items():
+                obj = self._init_objs.get(obj_name)
+                if obj is not None and os.path.exists(prepared_usd_path):
+                    obj._prepared_usd_path = prepared_usd_path
+                    obj._relative_prim_path = relative_prim_path
+                    if scale is not None:
+                        obj._load_config["scale"] = scale.clone() if isinstance(scale, th.Tensor) else scale
+                    obj._load_config["kinematic_only"] = kinematic_only
 
         # Copy the prebuilt USD to a new path
         decrypted_fd, instance_usd_path = tempfile.mkstemp(os.path.basename(scene_file_path) + ".usd", dir=og.tempdir)
@@ -383,22 +409,22 @@ class Scene(Serializable, Registerable, Recreatable, ABC):
 
         # Now load the objects with their own logic
         with og.sim.adding_objects(objs=self._init_objs.values()):
-            for obj_name, obj in self._init_objs.items():
-                # Import into the simulator
-                self.add_object(obj, _batched_call=True)
-                # Set the init pose accordingly. The init pose is authored in the scene frame, and the
-                # scene prim currently sits at the temporary z offset above, so include that offset in
-                # this world-frame write. Otherwise the offset gets baked into the object's USD local
-                # transform (local = scene_z - (-offset) = scene_z + |offset|), and once the scene prim
-                # moves to its final tile position every object inherits a +|offset| world-z error.
-                # Later scene-relative load_state writes hide this for most objects, but any object
-                # that never receives one (e.g. scene furniture under the eval's partial-scene-load
-                # path, such as the stove burner in cook_hot_dogs) physically stays ~100 m above its
-                # scene in every env other than env 0.
-                obj.set_position_orientation(
-                    position=th.as_tensor(self._init_state[obj_name]["root_link"]["pos"]) + initial_scene_prim_pos,
-                    orientation=self._init_state[obj_name]["root_link"]["ori"],
-                )
+            with og.sim.defer_fabric_sync():
+                for obj_name, obj in self._init_objs.items():
+                    # Import into the simulator
+                    self.add_object(obj, _batched_call=True)
+                    # Set the init pose directly in parent (scene) frame. self._scene_prim has
+                    # identity orientation and unit scale, so writing the local pose places the
+                    # object at init_pos + initial_scene_prim_pos in world frame without baking
+                    # initial_scene_prim_pos into the local transform or flushing Fabric to read
+                    # the parent world transform.
+                    XFormPrim.set_position_orientation(
+                        obj,
+                        position=th.as_tensor(self._init_state[obj_name]["root_link"]["pos"]),
+                        orientation=th.as_tensor(self._init_state[obj_name]["root_link"]["ori"]),
+                        frame="parent",
+                    )
+                    obj.clear_states_cache()
 
         # Position the scene prim based on the last scene's right edge
         # NOTE: for empty scenes (no objects), the computed AABB is degenerate, so we manually use a zero extent

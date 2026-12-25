@@ -2202,6 +2202,10 @@ def get_world_pose(prim_path):
 def _get_world_pose_with_scale_from_fabric_hierarchy(prim_path):
     # Check that no reads from Fabric are happening during a physics step.
     assert not og.sim.currently_stepping, "Do not read poses from Fabric during a physics step, this is quite slow!"
+    if og.sim._defer_fabric_sync > 0 and og.sim.is_stopped():
+        prim = og.sim.stage.GetPrimAtPath(prim_path)
+        return lazy.pxr.UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(lazy.pxr.Usd.TimeCode.Default())
+    og.sim.flush_fabric_sync()
 
     return og.sim.fabric_hierarchy.get_world_xform(lazy.usdrt.Sdf.Path(prim_path))
 
@@ -2236,6 +2240,10 @@ def get_local_pose(prim_path):
 
 def _get_local_pose_with_scale_from_fabric_hierarchy(prim_path):
     assert not og.sim.currently_stepping, "Do not read poses from Fabric during a physics step, this is quite slow!"
+    if og.sim._defer_fabric_sync > 0 and og.sim.is_stopped():
+        prim = og.sim.stage.GetPrimAtPath(prim_path)
+        return lazy.pxr.UsdGeom.Xformable(prim).GetLocalTransformation()
+    og.sim.flush_fabric_sync()
 
     return og.sim.fabric_hierarchy.get_local_xform(lazy.usdrt.Sdf.Path(prim_path))
 

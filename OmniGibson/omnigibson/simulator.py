@@ -485,6 +485,11 @@ def _launch_simulator(*args, **kwargs):
             self._usd_guard_enabled = False
             self._usd_guard_listener = None
 
+            # Deferred Fabric synchronization state for batching USD edits (e.g. scene loading)
+            self._defer_fabric_sync = 0
+            self._fabric_sync_dirty = False
+            self._fabric_xforms_dirty = False
+
             # Create the SimulationContext instance (composition instead of inheritance)
             self._sim_context = lazy.isaacsim.core.api.SimulationContext(
                 physics_dt=physics_dt,
@@ -1774,7 +1779,34 @@ def _launch_simulator(*args, **kwargs):
             finally:
                 self._editing_usd = False
                 self._editing_usd_caller = None
+                if self._defer_fabric_sync > 0:
+                    self._fabric_sync_dirty = True
+                    self._fabric_xforms_dirty = True
+                else:
+                    self.usdrt_stage.SynchronizeToFabric()
+
+        def flush_fabric_sync(self):
+            """Synchronize any deferred USD edits to Fabric and refresh world xforms if needed."""
+            if self._fabric_sync_dirty:
+                self._fabric_sync_dirty = False
                 self.usdrt_stage.SynchronizeToFabric()
+            if self._fabric_xforms_dirty:
+                self._fabric_xforms_dirty = False
+                self.fabric_hierarchy.update_world_xforms()
+
+        @contextlib.contextmanager
+        def defer_fabric_sync(self):
+            """
+            Defer SynchronizeToFabric() calls made by editing_usd() until the outermost
+            defer_fabric_sync() exits or flush_fabric_sync() is called before a Fabric read.
+            """
+            self._defer_fabric_sync += 1
+            try:
+                yield
+            finally:
+                self._defer_fabric_sync -= 1
+                if self._defer_fabric_sync == 0:
+                    self.flush_fabric_sync()
 
         def _enable_usd_guard(self):
             """Enable the guard that detects USD edits outside editing_usd() context."""
