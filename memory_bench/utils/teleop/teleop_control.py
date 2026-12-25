@@ -48,15 +48,20 @@ def restore_instance_start(server, entry):
     """Load the sampled base pose and establish a start using the current reset joints."""
     import omnigibson as og
 
+    # Release active assisted grasps before snapshotting and restoring the live robot state.
+    if hasattr(server.robot, "release_grasp_immediately"):
+        for arm in server.robot.arm_names:
+            server.robot.release_grasp_immediately(arm=arm)
+    for arm in server.robot.arm_names:
+        server.robot._ag_obj_in_hand[arm] = None
+        server.robot._ag_release_counter[arm] = None
+        if hasattr(server.robot, "_ag_grasp_counter"):
+            server.robot._ag_grasp_counter[arm] = None
+
     # Prepared worlds omit the robot; keep the live teleop articulation when restoring.
     initial = merge_scene_assets(entry, server.env.scene.save(as_dict=True), (server.robot.name,))
     server.env.scene.restore(initial)
     sync_light_visibility_from_toggles(server.env.scene)
-    # Empty-handed entries do not serialize a pending assisted-grasp release window.
-    for arm in server.robot.arm_names:
-        if server.robot._ag_release_counter[arm] is not None:
-            server.robot._ag_obj_in_hand[arm] = None
-            server.robot._ag_release_counter[arm] = None
     server.env._optimize_sim_for_data_collection(viewport_camera_path=og.sim.viewer_camera.active_camera_path)
     server.robot.reset()
     server.robot.set_position_orientation(entry["robot"]["position"], entry["robot"]["orientation"])

@@ -43,7 +43,15 @@ def collection(tmp_path, monkeypatch):
             }
             self._ag_obj_in_hand = {"left": None}
             self._ag_release_counter = {"left": None}
+            self._ag_grasp_counter = {"left": None}
+            self.released_arms = []
             self.unstable = False
+
+        def release_grasp_immediately(self, arm="default"):
+            self.released_arms.append(arm)
+            self._ag_obj_in_hand[arm] = None
+            self._ag_release_counter[arm] = None
+            self._ag_grasp_counter[arm] = None
 
         def reset(self):
             self.state["joint_pos"] = self.reset_joint_pos.tolist()
@@ -96,8 +104,6 @@ def collection(tmp_path, monkeypatch):
         def restore(self, snapshot, **kwargs):
             objects = scene_objects(snapshot)
             robot.state = deepcopy(objects["robot"])
-            if robot._ag_release_counter["left"] is None:
-                robot._ag_obj_in_hand = {"left": None}
             mug.clear()
             mug.update(deepcopy(objects["mug"]))
 
@@ -441,6 +447,30 @@ def test_restart_rerecords_same_instance_and_preserves_old_files(collection, com
     restarted.restart_requested = True
     restarted.process()
     assert server._session_collector.run_dir.name == "demo_003"
+
+
+def test_restart_releases_active_grasp_before_restore(collection):
+    collector, robot, mug = collection
+    server, env = collector.server, collector.server.env
+    collector._start_segment()
+    mug["done"] = "unfinished changes"
+    robot._ag_obj_in_hand["left"] = mug
+    robot._ag_release_counter["left"] = None
+    robot._ag_grasp_counter["left"] = 2
+    robot.released_arms.clear()
+    env.step(th.zeros(6))
+
+    collector.restart_requested = True
+    collector.process()
+
+    restarted = server._session_collector
+    assert restarted is not collector
+    assert "left" in robot.released_arms
+    assert robot._ag_obj_in_hand["left"] is None
+    assert robot._ag_release_counter["left"] is None
+    assert robot._ag_grasp_counter["left"] is None
+    assert mug["done"] is None
+    assert not env.is_recording and server._waiting_to_resume
 
 
 def test_restart_load_failure_preserves_current_recording(collection, monkeypatch):

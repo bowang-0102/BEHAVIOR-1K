@@ -698,3 +698,59 @@ def test_alignment_prompts_persist_alongside_transient_notifications(monkeypatch
     collector.run_finished = True
     server.refresh_status_display()
     assert server.status_labels.text == "Instance 1 | demo_001 | Key 1"
+
+
+def _free_local_port():
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_zmq_server_thread_stops_without_context_terminated(monkeypatch):
+    import time
+
+    exceptions = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: exceptions.append(args.exc_value))
+    port = _free_local_port()
+    server = og_robot.ZMQRobotServer(robot=object(), host="127.0.0.1", port=port, verbose=False)
+    thread = og_robot.ZMQServerThread(server)
+    thread.start()
+    assert server._started.wait(timeout=2.0)
+    time.sleep(0.05)
+
+    thread.terminate()
+    thread.join(timeout=2.0)
+
+    assert not thread.is_alive()
+    assert exceptions == []
+
+
+def test_zmq_server_stop_before_serve_does_not_hang():
+    port = _free_local_port()
+    server = og_robot.ZMQRobotServer(robot=object(), host="127.0.0.1", port=port, verbose=False)
+    server.stop()
+
+
+def test_serve_prints_traceback_and_aborts_with_exception_reason(capsys):
+    server = og_robot.OGRobotServer.__new__(og_robot.OGRobotServer)
+    server._zmq_server_thread = Mock()
+    server._update_observations = Mock()
+    server._process_button_inputs = Mock()
+    collector = Mock(run_finished=False)
+    collector.abort.side_effect = lambda reason="operator stopped collection": setattr(collector, "run_finished", True)
+    collector.process.side_effect = RuntimeError("boom")
+    server._session_collector = collector
+    stopped = []
+    server.stop = lambda: stopped.append(True)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        server.serve()
+
+    stderr = capsys.readouterr().err
+    assert "RuntimeError: boom" in stderr
+    assert "Traceback (most recent call last):" in stderr
+    collector.abort.assert_called_once()
+    assert "RuntimeError: boom" in collector.abort.call_args.args[0]
+    assert stopped == [True]

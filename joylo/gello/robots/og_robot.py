@@ -1,6 +1,8 @@
 import os
+import sys
 import time
 import threading
+import traceback
 import torch as th
 import numpy as np
 from typing import Dict, Optional
@@ -843,6 +845,12 @@ class OGRobotServer:
 
                     # Update visualizations and status
                     self._update_visualization_and_status(info)
+        except Exception as exc:
+            traceback.print_exc()
+            sys.stderr.flush()
+            if self._session_collector is not None and not self._session_collector.run_finished:
+                self._session_collector.abort(f"exception: {type(exc).__name__}: {exc}")
+            raise
         finally:
             if self._session_collector is not None:
                 if not self._session_collector.run_finished:
