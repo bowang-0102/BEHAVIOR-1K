@@ -83,7 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--render-stride",
         type=int,
-        default=1,
+        default=3,
         help="Render every N simulation steps (e.g. 3 for 10fps, 5 for 6fps); always renders before policy inference (default: 1).",
     )
     parser.add_argument(
