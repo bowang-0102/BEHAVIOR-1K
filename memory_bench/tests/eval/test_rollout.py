@@ -310,7 +310,7 @@ def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
     assert (results["completed"], results["errors"], results["missing"]) == (1, 1, 1)
     assert results["is_complete"] is False
     assert "q_score" not in results
-    assert (results["sr"], results["mean_steps"], results["mean_wall_time_s"]) == (None, None, None)
+    assert (results["success_rate"], results["mean_steps"], results["mean_wall_time_s"]) == (None, None, None)
     assert "mean_agent_distance" not in results
 
     config.instance_indices = None
@@ -321,7 +321,7 @@ def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
 
     results = read_json(run_dir / "results.json")
     assert results["is_complete"] is True
-    assert results["successes"] == 3 and results["sr"] == 1.0
+    assert results["successes"] == 3 and results["success_rate"] == 1.0
     assert results["mean_agent_distance"] == pytest.approx({"base": 1.0, "left": 0.2, "right": 0.3})
     run_cfg = read_json(run_dir / "run.json")
     assert run_cfg["max_steps"] == 1
@@ -480,7 +480,7 @@ def test_restore_batch_preserves_awake_objects_and_steps_physics(monkeypatch):
     mem_env.task = SimpleNamespace(
         query_activity="mb_return_book_to_original_bookcase",
         check_init=Mock(return_value=True),
-        memory_decision={},
+        variant_object_scopes=Mock(return_value={}),
     )
     mem_env.object_scopes = {}
     mem_env.variant_scopes = {}
@@ -517,6 +517,7 @@ def test_summarize_results_strict_completeness():
     ok_a = {
         "status": "completed",
         "success": True,
+        "task_completed": True,
         "memory_decision": {"decided": True, "correct": True, "step": 5},
         "steps": 10,
         "wall_time_s": 2.0,
@@ -525,6 +526,7 @@ def test_summarize_results_strict_completeness():
     ok_b = {
         "status": "completed",
         "success": False,
+        "task_completed": False,
         "memory_decision": {"decided": True, "correct": False, "step": 12},
         "steps": 20,
         "wall_time_s": 4.0,
@@ -533,6 +535,7 @@ def test_summarize_results_strict_completeness():
     ok_c = {
         "status": "completed",
         "success": False,
+        "task_completed": False,
         "memory_decision": {"decided": False, "correct": False, "step": None},
         "steps": 30,
         "wall_time_s": 6.0,
@@ -541,6 +544,13 @@ def test_summarize_results_strict_completeness():
     err = {"status": "error", "success": False, "steps": 0, "wall_time_s": None}
 
     complete = summarize_results([ok_a, ok_b, ok_c], expected=3)
+    assert list(complete) == [
+        "expected", "completed", "errors", "missing", "is_complete",
+        "task_completions", "memory_decided", "memory_correct", "successes",
+        "completion_rate", "mem_acc", "success_rate",
+        "mean_agent_distance", "mean_steps", "mean_wall_time_s",
+    ]
+    assert "sr" not in complete
     assert complete["is_complete"] is True
     assert (complete["expected"], complete["completed"], complete["errors"], complete["missing"], complete["successes"]) == (
         3,
@@ -550,9 +560,19 @@ def test_summarize_results_strict_completeness():
         1,
     )
     assert (complete["memory_correct"], complete["memory_decided"]) == (1, 2)
-    assert complete["sr"] == pytest.approx(1 / 3)
+    assert complete["success_rate"] == pytest.approx(1 / 3)
     assert complete["mem_acc"] == pytest.approx(0.5)
-    assert complete["completion_rate"] == pytest.approx(2 / 3)
+    assert complete["task_completions"] == 1
+    assert complete["completion_rate"] == pytest.approx(1 / 3)
+
+    wrong_goal = summarize_results([dict(ok_b, task_completed=True)], expected=1)
+    assert (wrong_goal["completion_rate"], wrong_goal["mem_acc"], wrong_goal["success_rate"]) == (1.0, 0.0, 0.0)
+
+    legacy = ok_b.copy()
+    legacy.pop("task_completed")
+    mixed = summarize_results([ok_a, legacy], expected=2)
+    assert mixed["task_completions"] is None and mixed["completion_rate"] is None
+    assert mixed["mem_acc"] == mixed["success_rate"] == 0.5
     assert "q_score" not in complete
     assert complete["mean_steps"] == pytest.approx(20.0)
     assert complete["mean_wall_time_s"] == pytest.approx(4.0)
@@ -569,7 +589,7 @@ def test_summarize_results_strict_completeness():
         summarize_results([], expected=0),
     ):
         assert incomplete["is_complete"] is False
-        assert incomplete["sr"] is None
+        assert incomplete["success_rate"] is None
         assert incomplete["mem_acc"] is None
         assert incomplete["completion_rate"] is None
         assert "q_score" not in incomplete
@@ -578,39 +598,209 @@ def test_summarize_results_strict_completeness():
         assert "mean_agent_distance" not in incomplete
 
 
-def test_memory_task_metric_locks_first_commitment(monkeypatch):
-    from types import SimpleNamespace
-    import omnigibson as og
-    from memory_bench.eval.environment import MemoryTaskMetric
+def test_query_completion_uses_candidate_bindings_and_full_goal(monkeypatch):
+    from bddl.predicates import OnTop, Open, ToggledOn
+    from memory_bench.tasks.mb000_retrieve_bottle_of_milk import TASK as milk
+    from memory_bench.eval.environment import MemoryEnvAccessor
+    from memory_bench.tasks.mb001_return_book_to_original_bookcase import TASK as book
+    from memory_bench.tasks.mb003_place_radio_by_previous_state import TASK as radio
+    from omnigibson.utils import bddl_utils
 
-    monkeypatch.setattr(og, "sim", SimpleNamespace(get_rendering_dt=lambda: 1.0 / 30.0))
+    def check(task, bindings, facts):
+        scope = {key: SimpleNamespace(name=name) for key, name in bindings.items()}
+        env = SimpleNamespace(
+            task=task,
+            variant_ids={0: "A"},
+            variant_scopes={0: task.variant_object_scopes(scope, "A")},
+            successes={0: False},
+        )
+        monkeypatch.setattr(
+            bddl_utils, "evaluate_bddl_predicate",
+            lambda predicate, *objs: (predicate, *(obj.name for obj in objs)) in facts,
+        )
+        return MemoryEnvAccessor(env, 0).any_query_goal_satisfied()
 
-    # Simulate wrong commitment on step 1, then trial-and-error right commitment on step 2
-    matches_seq = [[], ["B"], ["A"]]
-    step_idx = {"i": 0}
-    accessor = SimpleNamespace(
-        scene="scene0",
-        variant_id="A",
-        get_goal_option_satisfaction=lambda: [[False]],
-        matched_memory_decisions=lambda: matches_seq[step_idx["i"]],
-    )
-    metric = MemoryTaskMetric(env_accessor=accessor)
-    metric.reset()
-    for i in range(3):
-        step_idx["i"] = i
-        metric.step(action=None, obs={}, reward=0.0, terminated=False, truncated=False, info={})
-    agg = metric.aggregate()
-    assert agg["memory_decision"] == {"decided": True, "correct": False, "step": 2}
+    # The logical role bookcase_1 is bound to a different physical shelf in B.
+    bindings = {**book.variants["A"], "hardback.n.01_1": "book"}
+    assert check(book, bindings, {(OnTop, "book", book.variants["B"]["bookcase.n.01_1"])})
+    assert not check(book, bindings, {(OnTop, "book", book.variants["A"]["bookcase.n.01_3"])})
+    bindings = radio.variants["A"]
+    placed = {(OnTop, "radio", bindings["coffee_table.n.01_1"])}
+    assert check(radio, bindings, placed)
+    assert not check(radio, bindings, placed | {(ToggledOn, "radio")})
 
-    # Simulate right first commitment on step 1 (matching multi-variant subset like mb007)
-    matches_seq = [["AB", "CB"], ["BA"]]
-    metric.reset()
-    accessor.variant_id = "AB"
-    for i in range(2):
-        step_idx["i"] = i
-        metric.step(action=None, obs={}, reward=0.0, terminated=False, truncated=False, info={})
-    agg2 = metric.aggregate()
-    assert agg2["memory_decision"] == {"decided": True, "correct": True, "step": 1}
+    bindings = {**milk.variants["A"], "bottle__of__milk.n.01_1": "milk"}
+    open_door = {(Open, bindings["electric_refrigerator.n.01_1"])}
+    on_table = {(OnTop, "milk", bindings["breakfast_table.n.01_1"])}
+    assert not check(milk, bindings, open_door)
+    assert not check(milk, bindings, open_door | on_table)
+    assert check(milk, bindings, on_table)
+
+
+@pytest.fixture
+def decision_scene(monkeypatch):
+    """Exercise the real task bindings and metrics with controllable physical sensor readings."""
+    from memory_bench.eval import environment as mod
+    from memory_bench.tasks import ALL_TASKS
+    from omnigibson.utils import bddl_utils
+
+    monkeypatch.setattr(mod.og, "sim", SimpleNamespace(get_rendering_dt=lambda: 1.0 / 30.0))
+
+    def build(prefix, gt):
+        task = next(t for key, t in ALL_TASKS.items() if key.startswith(prefix + "_"))
+        facts, held, heights = set(), {}, {}
+
+        def predicate(cls, *objs):
+            return (cls.__name__, *(obj.name for obj in objs)) in facts
+
+        def grasp(arm, candidate_obj):
+            if held.get(arm) == candidate_obj.name:
+                return mod.IsGraspingState.TRUE
+            return mod.IsGraspingState.FALSE
+
+        monkeypatch.setattr(mod, "evaluate_bddl_predicate", predicate)
+        monkeypatch.setattr(bddl_utils, "evaluate_bddl_predicate", predicate)
+        robot = SimpleNamespace(arm_names=("left", "right"), is_grasping=grasp)
+        scene = Mock(robots=[robot])
+        objects = {}
+        for role in task.object_usage[task.query_activity]["used"]:
+            name = task.variants[gt].get(role, role)
+            objects[role] = SimpleNamespace(
+                name=name, get_position_orientation=lambda n=name: ((0, 0, heights.get(n, 1.0)), None)
+            )
+        env = object.__new__(mod.MemoryEnvironment)
+        env.task = task
+        env.env = SimpleNamespace(scenes=[scene])
+        env.variant_ids = {0: gt}
+        env.variant_scopes = {0: task.variant_object_scopes(objects, gt)}
+        env.object_scopes = {0: objects}
+        env.successes = {0: False}
+        metric = mod.MemoryTaskMetric(env_accessor=mod.MemoryEnvAccessor(env, 0))
+        metric.reset()
+
+        def step():
+            env.goal_satisfaction(0)
+            metric.step()
+            return metric.aggregate()
+
+        return SimpleNamespace(
+            facts=facts, held=held, heights=heights, step=step, metric=metric, variants=task.variants,
+            scopes=env.variant_scopes[0], successes=env.successes,
+        )
+
+    return build
+
+
+@pytest.mark.parametrize("task", ["mb004", "mb008"])
+def test_first_placement_locks_per_object(decision_scene, task):
+    from memory_bench.eval.utils.score_utils import summarize_results
+
+    scene = decision_scene(task, "A1B1")
+    scene.facts.add(("OnTop", "mug.n.04_1", "bookcase_otwukr_1"))
+    partial = scene.step()
+    assert not partial["task_completed"]
+    record = dict(status="completed", success=False, steps=1, wall_time_s=1.0, **partial)
+    first = summarize_results([record], 1)
+    assert (first["memory_decided"], first["memory_correct"], first["mem_acc"]) == (1, 0, 0)
+    scene.facts.clear()
+    scene.facts.add(("OnTop", "mug.n.04_1", "bookcase_otwukr_0"))
+    scene.facts.add(("OnTop", "box__of__tissue.n.01_1", "bookcase_otwukr_2"))
+    final = scene.step()
+    assert final["task_completed"] and scene.successes[0]
+    decisions = final["memory_decisions"]
+    assert decisions["mug"]["step"] == 1 and not decisions["mug"]["correct"]
+    assert decisions["tissue_box"]["step"] == 2 and decisions["tissue_box"]["correct"]
+    result = summarize_results([dict(record, **final, success=True)], 1)
+    assert (result["completion_rate"], result["mem_acc"], result["success_rate"]) == (1, 0.5, 1)
+    scene.facts.clear()
+    assert scene.step()["task_completed"]
+    scene.metric.reset()
+    assert not scene.step()["task_completed"]
+    assert not any(d["decided"] for d in scene.step()["memory_decisions"].values())
+
+
+def test_bowl_requires_grasp_and_lift_and_ketchup_is_independent(decision_scene):
+    scene = decision_scene("mb005", "BS2")
+    scene.facts.add(("OnTop", "bottle__of__catsup.n.01_1", "countertop_kelzer_0"))
+    scene.held["right"] = "bowl_a"
+    first = scene.step()["memory_decisions"]
+    assert first["ketchup"]["correct"] and not first["bowl"]["decided"]
+    scene.facts.clear()
+    scene.heights["bowl_a"] = 1.1
+    scene.facts.add(("Touching", "bowl_a", "bar_udatjt_0"))
+    assert not scene.step()["memory_decisions"]["bowl"]["decided"]
+    scene.facts.clear()
+    scene.held.clear()
+    assert not scene.step()["memory_decisions"]["bowl"]["decided"]
+    scene.held["right"] = "bowl_a"
+    bowl = scene.step()["memory_decisions"]["bowl"]
+    assert bowl["choices"] == ["bowl_a"] and not bowl["correct"] and bowl["step"] == 4
+    scene.held["right"] = "bowl_b"
+    scene.heights["bowl_b"] = 1.2
+    assert not scene.step()["memory_decisions"]["bowl"]["correct"]
+
+
+def test_both_bowls_only_invalidate_bowl(decision_scene):
+    scene = decision_scene("mb005", "AS1")
+    scene.held.update(left="bowl_a", right="bowl_b")
+    scene.heights.update(bowl_a=1.1, bowl_b=1.1)
+    scene.facts.add(("OnTop", "bottle__of__catsup.n.01_1", "countertop_kelker_0"))
+    decisions = scene.step()["memory_decisions"]
+    assert decisions["bowl"]["ambiguous"] and not decisions["bowl"]["correct"]
+    assert decisions["ketchup"]["correct"] and not decisions["ketchup"]["ambiguous"]
+
+
+def test_shared_cabinet_is_one_choice_and_conflicting_doors_lock_wrong(decision_scene):
+    scene = decision_scene("mb007", "AB")
+    target = scene.variants["AB"]["cabinet.n.01_2"]
+    assert target == scene.variants["CB"]["cabinet.n.01_2"]
+    scene.facts.add(("Open", target))
+    first = scene.step()
+    assert not first["task_completed"]
+    decision = first["memory_decisions"]["cabinet"]
+    assert decision["correct"] and decision["choices"] == [target]
+    scene.metric.reset()
+    other = ("Open", scene.variants["BA"]["cabinet.n.01_2"])
+    scene.facts.add(other)
+    decision = scene.step()["memory_decisions"]["cabinet"]
+    assert decision["decided"] and decision["ambiguous"] and not decision["correct"]
+    scene.facts.remove(other)
+    assert not scene.step()["memory_decisions"]["cabinet"]["correct"]
+
+
+def test_all_task_physical_choices(decision_scene):
+    from memory_bench.tasks import ALL_TASKS
+
+    for task in ALL_TASKS.values():
+        prefix = task.task_name[:5]
+        for gt in task.variants:
+            scene = decision_scene(prefix, gt)
+            assert len(scene.metric.options) == (2 if prefix in {"mb004", "mb005", "mb008"} else 1)
+            for options in scene.metric.options.values():
+                assert len(options) == (3 if prefix == "mb007" else 2)
+            for variant, scope in scene.scopes.items():
+                scene.facts.clear()
+                scene.heights.clear()
+                scene.held.clear()
+                scene.metric.reset()
+                for event, *roles in task.memory_decision[variant].values():
+                    names = [scope[role].name for role in roles]
+                    if event == "grasp_lift":
+                        scene.held["left"] = names[0]
+                        scene.heights[names[0]] = 1.1
+                    else:
+                        scene.facts.add(({"open": "Open", "ontop": "OnTop"}[event], *names))
+                observed = scene.step()["memory_decisions"]
+                assert all(d["decided"] and not d["ambiguous"] for d in observed.values())
+                if prefix in {"mb004", "mb008"}:
+                    assert observed["mug"]["correct"] == (gt[:2] == variant[:2])
+                    assert observed["tissue_box"]["correct"] == (gt[2:] == variant[2:])
+                elif prefix == "mb005":
+                    assert observed["bowl"]["correct"] == (gt[0] == variant[0])
+                    assert observed["ketchup"]["correct"] == (gt[1:] == variant[1:])
+                else:
+                    same = gt[-1] == variant[-1] if prefix == "mb007" else gt == variant
+                    assert next(iter(observed.values()))["correct"] == same
 
 
 def test_render_stride_skips_stack_and_forces_policy_boundary_render(tmp_path, monkeypatch):

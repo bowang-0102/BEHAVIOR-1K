@@ -93,7 +93,7 @@ TASK = MemoryTask(
         },
     },
     memory_decision={
-        "A": [["ontop", "flashlight.n.01_1", "desk.n.01_1"]],
-        "B": [["ontop", "flashlight.n.01_1", "bookcase.n.01_1"]],
+        "A": {"flashlight": ["ontop", "flashlight.n.01_1", "desk.n.01_1"]},
+        "B": {"flashlight": ["ontop", "flashlight.n.01_1", "bookcase.n.01_1"]},
     },
 )

@@ -115,10 +115,10 @@ TASK = MemoryTask(
         for variant in _VARIANTS
     },
     memory_decision={
-        variant: [
-            ["ontop", "bowl.n.01_1", "microwave.n.02_1"],
-            ["ontop", "bottle__of__catsup.n.01_1", "countertop.n.01_2"],
-        ]
+        variant: {
+            "bowl": ["grasp_lift", "bowl.n.01_1", "countertop.n.01_1"],
+            "ketchup": ["ontop", "bottle__of__catsup.n.01_1", "countertop.n.01_2"],
+        }
         for variant in _VARIANTS
     },
 )

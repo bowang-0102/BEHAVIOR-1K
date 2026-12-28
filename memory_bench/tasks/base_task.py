@@ -29,8 +29,9 @@ class MemoryTask:
     init: dict[str, dict[str, list[list[Any]]]]
     goal: dict[str, dict[str, list[list[Any]]]]
 
-    # BDDL predicates indicating first commitment to a candidate variant during Query.
-    memory_decision: dict[str, list[list[Any]]] = field(default_factory=dict, kw_only=True)
+    # variant -> independent decision name -> [event, *roles]. Each name locks once.
+    # Events are physical predicates (open, ontop) or grasp_lift(object, original support).
+    memory_decision: dict[str, dict[str, list[str]]] = field(default_factory=dict, kw_only=True)
 
     # Optional sampling constraints and variant bindings.
     activity_whitelists: dict[str, dict[str, dict[str, dict[str, Any]]]] = field(default_factory=dict)
@@ -116,10 +117,7 @@ class MemoryTask:
         names = tuple(sorted(objects))
         key = (phase, segment_id, variant_id, names)
         if key not in self._compiled_conditions:
-            if phase == "memory_decision":
-                conditions = self.memory_decision[variant_id]
-            else:
-                conditions = (self.init if phase == "init" else self.goal)[variant_id][segment_id]
+            conditions = (self.init if phase == "init" else self.goal)[variant_id][segment_id]
             object_map = {}
             for name in names:
                 synset = name.rsplit("_", 1)[0]
@@ -175,13 +173,6 @@ class MemoryTask:
     def check_goal(self, segment_id: str, objects: Mapping[str, Any], variant_id: str) -> bool:
         """Check the segment's BDDL goal conditions against live objects."""
         compiled = self._compile_conditions("goal", segment_id, objects, variant_id)
-        return self._evaluate_conditions(compiled, objects)[0]
-
-    def check_memory_decision(self, objects: Mapping[str, Any], variant_id: str) -> bool:
-        """Check whether the live scene satisfies a candidate variant's memory decision predicates."""
-        if not self.memory_decision:
-            return False
-        compiled = self._compile_conditions("memory_decision", "query", objects, variant_id)
         return self._evaluate_conditions(compiled, objects)[0]
 
     def variant_object_scopes(

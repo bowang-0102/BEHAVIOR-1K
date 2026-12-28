@@ -8,7 +8,10 @@ import numpy as np
 import torch as th
 import yaml
 
+from bddl.predicates import OnTop, Open, Touching
+
 import omnigibson as og
+from omnigibson.controllers import IsGraspingState
 from omnigibson.envs.data_wrapper import _add_recorded_non_kin_states_to_scene_file
 from omnigibson.eval.utils.eval_utils import PROPRIOCEPTION_INDICES
 from omnigibson.macros import gm
@@ -70,8 +73,52 @@ class MemoryEnvAccessor:
     def get_goal_option_satisfaction(self) -> list[list[bool]]:
         return [self.memory_env.goal_satisfaction(self.env_idx)]
 
-    def matched_memory_decisions(self) -> list[str]:
-        return self.memory_env.matched_memory_decisions(self.env_idx)
+    def any_query_goal_satisfied(self) -> bool:
+        """Test complete candidate goals on the same live state, without changing success."""
+        # The evaluator has already checked the true variant on this step.
+        return self.success or any(
+            self.memory_env.task.check_goal("query", scope, candidate)
+            for candidate, scope in self.memory_env.variant_scopes[self.env_idx].items()
+            if candidate != self.variant_id
+        )
+
+    def decision_options(self):
+        """Bind once per episode. Histories sharing a physical choice share one option."""
+        task = self.memory_env.task
+        options = {}
+        targets = {}
+        for variant, scope in self.memory_env.variant_scopes[self.env_idx].items():
+            for name, (event, *roles) in task.memory_decision.get(variant, {}).items():
+                objects = tuple(scope[role] for role in roles)
+                choice = objects[0].name if event == "grasp_lift" else objects[-1].name
+                choices = options.setdefault(name, {})
+                if choice not in choices:
+                    choices[choice] = _DecisionOption(event, objects)
+                if variant == self.variant_id:
+                    targets[name] = choice
+        return options, targets
+
+
+class _DecisionOption:
+    """One observable choice for an independent decision in the current scene."""
+
+    def __init__(self, event: str, objects: tuple[Any, ...]):
+        self.event = event
+        self.objects = objects
+        if event == "grasp_lift":
+            self.initial_z = float(objects[0].get_position_orientation()[0][2])
+
+    def matches(self, env: MemoryEnvAccessor) -> bool:
+        if self.event == "grasp_lift":
+            obj, support = self.objects
+            robot = env.robot
+            return (
+                any(robot.is_grasping(arm=arm, candidate_obj=obj) == IsGraspingState.TRUE for arm in robot.arm_names)
+                and float(obj.get_position_orientation()[0][2]) > self.initial_z
+                and not evaluate_bddl_predicate(Touching, obj, support)
+            )
+        predicate = {"open": Open, "ontop": OnTop}[self.event]
+        return evaluate_bddl_predicate(predicate, *self.objects)
 
 
 class MemoryAgentMetric(AgentMetric):
@@ -90,39 +137,47 @@ class MemoryAgentMetric(AgentMetric):
 
 
 class MemoryTaskMetric(TaskMetric):
-    """TaskMetric adapter that tracks first-committed memory decision and simulator time."""
+    """Lock the first event per decision, independently of full Query completion."""
 
     def __init__(self, env_accessor: MemoryEnvAccessor | None = None):
         MetricBase.__init__(self, env_idx=0, env_accessor=env_accessor)
         self.timesteps = 0
-        self.memory_decided = False
-        self.memory_correct = False
-        self.memory_decision_step: int | None = None
 
     def reset(self, env=None):
         super().reset(env)
-        self.memory_decided = False
-        self.memory_correct = False
-        self.memory_decision_step = None
+        self.task_completed = False
+        self.options, self.targets = self._resolve_env(env).decision_options()
+        self.decisions = {
+            name: {"decided": False, "correct": False, "step": None, "choices": [], "ambiguous": False}
+            for name in self.options
+        }
 
     def _compute_step_metrics(self, env, action, obs, reward, terminated, truncated, info):
         result = super()._compute_step_metrics(env, action, obs, reward, terminated, truncated, info)
-        if not self.memory_decided:
-            matched = env.matched_memory_decisions()
-            if matched:
-                self.memory_decided = True
-                self.memory_correct = env.variant_id in matched
-                self.memory_decision_step = self.timesteps
+        # A wrong-variant completion counts for CR but never ends a rollout.
+        if not self.task_completed:
+            self.task_completed = env.any_query_goal_satisfied()
+        for name, options in self.options.items():
+            record = self.decisions[name]
+            if record["decided"]:
+                continue
+            matches = [choice for choice, option in options.items() if option.matches(env)]
+            if matches:
+                # Simultaneous conflicting choices consume one decision and cannot earn credit later.
+                record.update(
+                    decided=True,
+                    correct=matches == [self.targets[name]],
+                    step=self.timesteps,
+                    choices=matches,
+                    ambiguous=len(matches) > 1,
+                )
         return result
 
     def _compute_episode_metrics(self, env, episode_info):
         timesteps = episode_info.get("timesteps", [])[-1] if episode_info.get("timesteps") else self.timesteps
         return {
-            "memory_decision": {
-                "decided": self.memory_decided,
-                "correct": self.memory_correct,
-                "step": self.memory_decision_step,
-            },
+            "task_completed": self.task_completed,
+            "memory_decisions": self.decisions,
             "time": {
                 "simulator_steps": timesteps,
                 "simulator_time": timesteps * self.render_timestep,
@@ -300,9 +355,7 @@ class MemoryEnvironment:
                     raise ValueError("Failed to restore the Query entry state")
                 self.object_scopes[env_idx] = object_scope
                 self.variant_ids[env_idx] = variant_id
-                self.variant_scopes[env_idx] = (
-                    self.task.variant_object_scopes(object_scope, variant_id) if self.task.memory_decision else {}
-                )
+                self.variant_scopes[env_idx] = self.task.variant_object_scopes(object_scope, variant_id)
 
                 satisfied = self.goal_satisfaction(env_idx)
                 if all(satisfied):
@@ -359,14 +412,6 @@ class MemoryEnvironment:
         satisfied = [bool(condition.evaluate(evaluate)) for condition in goal_conditions]
         self.successes[env_idx] = all(satisfied)
         return satisfied
-
-    def matched_memory_decisions(self, env_idx: int) -> list[str]:
-        """Return all candidate variants whose memory_decision predicates are currently satisfied."""
-        return [
-            variant
-            for variant, scope in self.variant_scopes.get(env_idx, {}).items()
-            if self.task.check_memory_decision(scope, variant)
-        ]
 
     def close(self) -> None:
         if self.env is not None:

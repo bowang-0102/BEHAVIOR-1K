@@ -105,7 +105,7 @@ TASK = MemoryTask(
         for variant in _VARIANTS
     },
     memory_decision={
-        variant: [["ontop", "gaming_controller.n.01_1", "stand.n.04_1"]]
+        variant: {"controller": ["ontop", "gaming_controller.n.01_1", "stand.n.04_1"]}
         for variant in _VARIANTS
     },
 )

@@ -184,6 +184,8 @@ class Evaluator:
     def _build_run_config(self) -> dict[str, Any]:
         run_config: dict[str, Any] = {
             "task_name": self.dataset.task_name,
+            "completion_rule": "any_query_goal",
+            "memory_rule": "first_physical_choice_per_decision",
             "seed": self.config.seed,
             "num_rollouts": self.config.num_rollouts,
             "max_steps": self.dataset.max_steps,
@@ -292,15 +294,16 @@ class Evaluator:
                         result = batch_results[episode.episode_id]
                         stem = self._result_stem(episode.episode_id, rollout_id)
                         write_json_atomic(results_dir / f"{stem}.json", result)
-                        mem = result.get("memory_decision")
-                        if isinstance(mem, dict):
-                            if not mem["decided"]:
-                                mem_tag = "undecided"
-                            else:
-                                label = "correct" if mem["correct"] else "wrong"
-                                mem_tag = f"{label}@{mem['step']}"
-                        else:
-                            mem_tag = "n/a"
+                        labels = []
+                        for name, decision in result.get("memory_decisions", {}).items():
+                            label = "undecided"
+                            if decision["decided"]:
+                                label = "correct" if decision["correct"] else "wrong"
+                                if decision["ambiguous"]:
+                                    label = "ambiguous"
+                                label += f"@{decision['step']}"
+                            labels.append(f"{name}={label}")
+                        mem_tag = ", ".join(labels) or "n/a"
                         logger.info(
                             "%s (rollout %d): %s (%d steps, mem=%s)",
                             episode.episode_id,
@@ -322,18 +325,19 @@ class Evaluator:
             write_json_atomic(output_dir / "results.json", results)
 
         logger.info(
-            "%s: %d/%d completed, %d successes, %d errors, %d missing | sr=%s mem_acc=%s (%d/%d, completion_rate=%s) | results=%s",
+            "%s: %d/%d rollouts, %d successes, %d errors, %d missing | completion_rate=%s mem_acc=%s (%d/%d) "
+            "success_rate=%s | results=%s",
             dataset.task_name,
             results["completed"],
             results["expected"],
             results["successes"],
             results["errors"],
             results["missing"],
-            f"{results['sr']:.3f}" if results["sr"] is not None else "n/a",
+            f"{results['completion_rate']:.3f}" if results["completion_rate"] is not None else "n/a",
             f"{results['mem_acc']:.3f}" if results["mem_acc"] is not None else "n/a",
             results["memory_correct"],
             results["memory_decided"],
-            f"{results['completion_rate']:.3f}" if results["completion_rate"] is not None else "n/a",
+            f"{results['success_rate']:.3f}" if results["success_rate"] is not None else "n/a",
             output_dir,
         )
 
