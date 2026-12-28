@@ -6,6 +6,7 @@ from unittest.mock import Mock, call
 import numpy as np
 import pytest
 
+from memory_bench.eval import eval as eval_cli
 from memory_bench.eval import evaluator
 from memory_bench.eval.dataset import EvaluationDataset, EvaluationEpisode
 from memory_bench.eval.evaluator import EvalConfig
@@ -50,8 +51,6 @@ class _FakeMetric:
 
 
 def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeypatch):
-    from memory_bench.eval import eval as eval_cli
-
     monkeypatch.chdir(tmp_path)
     metadata = tmp_path / "outputs/datasets/memory_bench_task_instances/metadata"
     metadata.mkdir(parents=True)
@@ -81,7 +80,8 @@ def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeyp
         }
     rows = []
     for index, name in enumerate(["task_a", "task_b"]):
-        rows.append({"task_index": index, "task_name": name, "task": name, "max_steps": 3 + index})
+        mean = 1.5 if name == "task_a" else 1270.76
+        rows.append({"task_index": index, "task_name": name, "task": name, "mean_query_steps": mean})
         records = episodes[:1] if name == "task_a" else episodes
         write_json_atomic(metadata / name / "test_episodes.json", {"task_name": name, "instances": records})
         state_file = f"{name}.parquet"
@@ -100,7 +100,7 @@ def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeyp
     for row in rows:
         name = row["task_name"]
         dataset = EvaluationDataset.load(name, task_instances_root=metadata.parent)
-        assert (dataset.instruction, dataset.max_steps) == (row["task"], row["max_steps"])
+        assert (dataset.instruction, dataset.mean_query_steps) == (row["task"], row["mean_query_steps"])
         episode = dataset.episodes[0]
         assert episode.query_start_scene_file == metadata.parent / episodes[0]["query_start_scene_file"]
         for ep in dataset.episodes:
@@ -111,21 +111,21 @@ def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeyp
     runs = []
 
     def capture_run(self):
-        runs.append((self.dataset, self.config))
+        runs.append((self.dataset, self.config, self.max_steps))
         return True
 
     monkeypatch.setattr(eval_cli.Evaluator, "run", capture_run)
     argv = ["run", "--task-name", "task_b", "--policy", "local"]
     for selection, expected in [
         ([], None),
-        (["--instance-indices", "1", "--max-steps", "2", "--num-envs", "2", "--write-video"], [1]),
+        (["--instance-indices", "1", "--step-multiplier", "1.5", "--num-envs", "2", "--write-video"], [1]),
         (["--instance-indices", "2", "0"], [2, 0]),
     ]:
         monkeypatch.setattr(sys, "argv", argv + selection)
         eval_cli.main()
-        dataset, config = runs[-1]
+        dataset, config, max_steps = runs[-1]
         assert dataset.root == metadata.parent
-        assert dataset.max_steps == (2 if "--max-steps" in selection else 4)
+        assert max_steps == (1907 if "--step-multiplier" in selection else 2542)
         assert config.instance_indices == expected
         assert config.num_envs == (2 if "--num-envs" in selection else 1)
         assert config.write_video == ("--write-video" in selection)
@@ -138,10 +138,31 @@ def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeyp
         assert exc.value.code == 2
     assert len(runs) == 3
 
-    for limit in (0, -1):
-        with pytest.raises(ValueError, match="max_steps must be a positive integer"):
-            EvaluationDataset.load("task_b", metadata.parent, max_steps=limit)
-    assert EvaluationDataset.load("task_b", metadata.parent, max_steps=10).max_steps == 10
+    monkeypatch.setattr(sys, "argv", argv + ["--max-steps", "42"])
+    with pytest.raises(SystemExit):
+        eval_cli.parse_args()
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+def test_invalid_step_multiplier(tmp_path, monkeypatch, value):
+    monkeypatch.setattr(sys, "argv", ["run", "--task-name", "test", "--step-multiplier", str(value)])
+    with pytest.raises(SystemExit) as exc:
+        eval_cli.parse_args()
+    assert exc.value.code == 2
+    with pytest.raises(ValueError, match="step_multiplier"):
+        EvalConfig(output_dir=tmp_path, step_multiplier=value)
+
+
+@pytest.mark.parametrize("mean", [None, 0, -1, True, "5", float("nan"), float("inf")])
+def test_evaluation_requires_valid_query_mean(tmp_path, mean):
+    metadata = tmp_path / "metadata"
+    metadata.mkdir()
+    row = {"task_name": "test", "max_steps": 5}
+    if mean is not None:
+        row["mean_query_steps"] = mean
+    (metadata / "task.jsonl").write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="mean_query_steps"):
+        EvaluationDataset.load("test", tmp_path)
 
 
 def test_batched_rollout_handles_staggered_completion_metrics_and_video(tmp_path, monkeypatch):
@@ -150,7 +171,7 @@ def test_batched_rollout_handles_staggered_completion_metrics_and_video(tmp_path
     ep1 = EvaluationEpisode("episode_00000101", "B", 1, tmp_path / "q1.json", {"observations": "ep1.parquet"})
     write_json_atomic(ep0.query_start_scene_file, _fake_snapshot())
     write_json_atomic(ep1.query_start_scene_file, _fake_snapshot())
-    dataset = EvaluationDataset("task", tmp_path, "Query", 2, [ep0, ep1])
+    dataset = EvaluationDataset("task", tmp_path, "Query", 1, [ep0, ep1])
 
     policy = Mock()
     policy.act.side_effect = [
@@ -194,7 +215,7 @@ def test_batched_rollout_handles_staggered_completion_metrics_and_video(tmp_path
     config = EvalConfig(output_dir=tmp_path, num_envs=2, seed=11, write_video=True, video_fps=30)
     video_dir = tmp_path / "videos"
     video_dir.mkdir()
-    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([ep0, ep1], env, budget=2, video_dir=video_dir)
+    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([ep0, ep1], env, video_dir=video_dir)
 
     assert policy.reset.call_args == call(seed=11, num_envs=2)
     assert policy.prepare_history.call_args == call([ep0.history, ep1.history])
@@ -232,7 +253,7 @@ def test_invalid_action_is_an_error_before_advancing_physics(tmp_path, monkeypat
     policy.act.return_value = np.full((1, ACTION_DIM), np.nan, dtype=np.float32)
 
     config = EvalConfig(output_dir=tmp_path, num_envs=1, seed=0)
-    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([episode], env, budget=1)
+    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([episode], env)
     result = results["ep"]
 
     assert (result["status"], result["end_reason"], result["steps"]) == ("error", "act", 0)
@@ -259,7 +280,7 @@ def test_restore_failure_isolates_failed_slot_from_healthy_slot(tmp_path, monkey
     policy.act.return_value = np.zeros((2, ACTION_DIM), dtype=np.float32)
 
     config = EvalConfig(output_dir=tmp_path, num_envs=2, seed=0)
-    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([ep0, ep1], env, budget=1)
+    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([ep0, ep1], env)
 
     assert results["ep_bad"]["status"] == "error" and results["ep_bad"]["end_reason"] == "restore"
     assert results["ep_ok"]["status"] == "completed" and results["ep_ok"]["success"] is True
@@ -280,7 +301,7 @@ def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
         root=tmp_path,
         task_name="task",
         instruction="Q",
-        max_steps=1,
+        mean_query_steps=1,
         episodes=episodes,
     )
 
@@ -324,7 +345,9 @@ def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
     assert results["successes"] == 3 and results["success_rate"] == 1.0
     assert results["mean_agent_distance"] == pytest.approx({"base": 1.0, "left": 0.2, "right": 0.3})
     run_cfg = read_json(run_dir / "run.json")
-    assert run_cfg["max_steps"] == 1
+    assert run_cfg["mean_query_steps"] == 1
+    assert run_cfg["step_multiplier"] == 2.0
+    assert run_cfg["max_steps"] == 2
 
     config.seed = 1
     with pytest.raises(ValueError, match="Run settings changed"):
@@ -358,7 +381,7 @@ def test_wall_time_starts_after_history_and_restore(monkeypatch, tmp_path):
     policy.act.side_effect = lambda obs, instruction: advance(3, np.zeros((1, ACTION_DIM), dtype=np.float32))
 
     config = EvalConfig(output_dir=tmp_path, num_envs=1, seed=0)
-    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([episode], env, budget=1)
+    results = evaluator.Evaluator(dataset, policy, config).rollout_batch([episode], env)
 
     assert elapsed == 35 and results["ep"]["wall_time_s"] == 5
 
@@ -841,11 +864,11 @@ def test_render_stride_skips_stack_and_forces_policy_boundary_render(tmp_path, m
         task_name="task_a",
         root=tmp_path,
         instruction="go",
-        max_steps=6,
+        mean_query_steps=3.9,
         episodes=[episode],
     )
     policy = _ChunkPolicy(chunk_size=5)
-    config = EvalConfig(output_dir=tmp_path, num_envs=1, write_video=True, video_fps=30, render_stride=3)
+    config = EvalConfig(output_dir=tmp_path, write_video=True, render_stride=3, step_multiplier=1.5)
     ev = evaluator.Evaluator(dataset, policy, config)
 
     env = Mock()
@@ -875,7 +898,7 @@ def test_render_stride_skips_stack_and_forces_policy_boundary_render(tmp_path, m
 
     results = ev.rollout_batch([episode], env, snapshots={"ep_0": _fake_snapshot()}, video_dir=tmp_path)
     assert results["ep_0"]["status"] == "completed"
-    assert results["ep_0"]["steps"] == 6
+    assert results["ep_0"]["steps"] == results["ep_0"]["max_steps"] == 6
 
     # Cached chunk steps (1, 2, 3, 4) skip _stack_observations; policy steps (0, 5) get full obs.
     assert "observation.state" in policy.obs_seen[0]
@@ -908,8 +931,6 @@ def test_render_stride_skips_stack_and_forces_policy_boundary_render(tmp_path, m
 
 
 def test_cli_validates_render_stride(monkeypatch):
-    from memory_bench.eval import eval as eval_cli
-
     monkeypatch.setattr(sys, "argv", ["run", "--task-name", "t", "--render-stride", "0"])
     with pytest.raises(SystemExit):
         eval_cli.parse_args()

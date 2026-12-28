@@ -13,6 +13,7 @@ Example:
 """
 
 import argparse
+import math
 import os
 from pathlib import Path
 
@@ -71,7 +72,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Number of rollouts per episode (default: 1).",
     )
-    parser.add_argument("--max-steps", type=int, help="Per-episode step limit (default: the task's published budget).")
+    parser.add_argument(
+        "--step-multiplier",
+        type=float,
+        default=EvalConfig.step_multiplier,
+        help="Episode limit is ceil(mean_query_steps x step_multiplier) (default multiplier: %(default)s).",
+    )
     parser.add_argument("--seed", type=int, default=0, help="Random seed for simulator and policy (default: 0).")
     parser.add_argument(
         "--write-video",
@@ -103,6 +109,8 @@ def parse_args(parser: argparse.ArgumentParser | None = None) -> argparse.Namesp
         parser.error("--num-envs must be >= 1")
     if args.num_rollouts < 1:
         parser.error("--num-rollouts must be >= 1")
+    if not math.isfinite(args.step_multiplier) or args.step_multiplier <= 0:
+        parser.error("--step-multiplier must be finite and > 0")
     if args.action_chunk_size < 1:
         parser.error("--action-chunk-size must be >= 1")
     if args.video_fps < 1:
@@ -118,7 +126,7 @@ def main() -> None:
     parser = _build_parser()
     args = parse_args(parser)
 
-    dataset = EvaluationDataset.load(args.task_name, args.task_instances_root, max_steps=args.max_steps)
+    dataset = EvaluationDataset.load(args.task_name, args.task_instances_root)
 
     if args.instance_indices is not None:
         if any(not 0 <= idx < len(dataset.episodes) for idx in args.instance_indices):
@@ -141,6 +149,7 @@ def main() -> None:
         instance_indices=args.instance_indices,
         num_envs=args.num_envs,
         num_rollouts=args.num_rollouts,
+        step_multiplier=args.step_multiplier,
         seed=args.seed,
         write_video=args.write_video,
         video_fps=args.video_fps,

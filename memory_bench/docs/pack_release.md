@@ -37,6 +37,12 @@ MB004 的变体顺序为 A1B1、A1B2、A2B1、A2B2，其他任务为 A、B。各
 - `meta/tasks.jsonl` 保存任务名和 Query 指令。分段指令和记忆区间见 `annotations/task-XXXX/episode_XXXXXXXX.json`，文件名使用包内 episode_index，帧区间左闭右开。
 - 测试包内每个任务的编号从 100 开始，依次对应 split 的 test 列表。场景和历史路径分别记录在 `metadata/<任务名>/test_episodes.json` 和 `metadata/<任务名>/task_history.json`，相对路径以 `memory_bench_task_instances/` 为根。
 
+## 评测步数
+
+评测包的 `metadata/task.jsonl` 为每个任务保存 `mean_query_steps`。它是训练示范中 Query 片段的平均动作步数，保留小数，不含历史和过渡片段。评测器按 `ceil(mean_query_steps × step_multiplier)` 计算每个 episode 的步数上限。参数 `--step-multiplier` 默认为 `2.0`，可指定正数，例如 `--step-multiplier 1.5`。`run.json` 记录均值、倍数和计算出的 `max_steps`。更换倍数时请使用独立的结果目录。
+
+没有训练集的组合任务优先沿用主任务均值。如果主任务尚未打包，则使用该组合任务自身 Query 示范的平均步数。评测时必须提供有效的 `mean_query_steps`。
+
 ## 复现打包
 
 在仓库根目录激活 `behavior_memory` 环境，确保 ffmpeg 可用。两个命令指定不同的新目录。小包只取每个任务的前两条训练样本，正式发布另含单任务训练集和评测数据。

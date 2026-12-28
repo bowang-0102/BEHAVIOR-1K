@@ -1,5 +1,6 @@
 import fcntl
 import logging
+import math
 import os
 import platform
 import sys
@@ -46,6 +47,7 @@ class EvalConfig:
     write_video: bool = False
     video_fps: int = 30
     render_stride: int = 1
+    step_multiplier: float = 2.0
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
@@ -53,6 +55,8 @@ class EvalConfig:
             raise ValueError(f"num_envs must be >= 1, got {self.num_envs}")
         if self.num_rollouts < 1:
             raise ValueError(f"num_rollouts must be >= 1, got {self.num_rollouts}")
+        if not math.isfinite(self.step_multiplier) or self.step_multiplier <= 0:
+            raise ValueError(f"step_multiplier must be finite and > 0, got {self.step_multiplier}")
         if self.video_fps < 1:
             raise ValueError(f"video_fps must be >= 1, got {self.video_fps}")
         if self.render_stride < 1:
@@ -149,6 +153,10 @@ class Evaluator:
         self._closed = False
         self._previous_sigint_handler = None
 
+    @property
+    def max_steps(self) -> int:
+        return math.ceil(self.dataset.mean_query_steps * self.config.step_multiplier)
+
     def __enter__(self) -> "Evaluator":
         self._previous_sigint_handler = signal(SIGINT, self._sigint_handler)
         return self
@@ -188,7 +196,9 @@ class Evaluator:
             "memory_rule": "first_physical_choice_per_decision",
             "seed": self.config.seed,
             "num_rollouts": self.config.num_rollouts,
-            "max_steps": self.dataset.max_steps,
+            "mean_query_steps": self.dataset.mean_query_steps,
+            "step_multiplier": self.config.step_multiplier,
+            "max_steps": self.max_steps,
             "instruction": self.dataset.instruction,
             "episodes": {episode.episode_id: episode.query_start_frame for episode in self.dataset.episodes},
             "omnigibson": og.__version__,
@@ -207,13 +217,13 @@ class Evaluator:
             return episode_id
         return f"{episode_id}_r{rollout_id}"
 
-    def _make_base_result(self, episode: EvaluationEpisode, budget: int, rollout_id: int = 0) -> dict[str, Any]:
+    def _make_base_result(self, episode: EvaluationEpisode, rollout_id: int = 0) -> dict[str, Any]:
         return {
             "task_name": self.dataset.task_name,
             "episode_id": episode.episode_id,
             "rollout_id": rollout_id,
             "seed": self.config.seed + rollout_id,
-            "max_steps": budget,
+            "max_steps": self.max_steps,
             "steps": 0,
             "wall_time_s": None,
         }
@@ -286,7 +296,6 @@ class Evaluator:
                         batch,
                         self._env,
                         snapshots=group_snapshots,
-                        budget=dataset.max_steps,
                         video_dir=video_dir if self.config.write_video else None,
                         rollout_id=rollout_id,
                     )
@@ -358,7 +367,6 @@ class Evaluator:
         env: MemoryEnvironment,
         *,
         snapshots: Mapping[str, dict] | None = None,
-        budget: int | None = None,
         video_dir: Path | None = None,
         rollout_id: int = 0,
     ) -> dict[str, dict[str, Any]]:
@@ -367,13 +375,10 @@ class Evaluator:
         if not 1 <= len(episodes) <= num_envs:
             raise ValueError(f"Expected 1..{num_envs} episodes in a batch, got {len(episodes)}")
 
-        max_steps = self.dataset.max_steps if budget is None else int(budget)
-        if max_steps < 1:
-            raise ValueError(f"budget must be >= 1, got {max_steps}")
-
+        max_steps = self.max_steps
         rollout_seed = self.config.seed + rollout_id
         results = {
-            episode.episode_id: self._make_base_result(episode, max_steps, rollout_id=rollout_id)
+            episode.episode_id: self._make_base_result(episode, rollout_id=rollout_id)
             for episode in episodes
         }
         slots = [

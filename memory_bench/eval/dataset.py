@@ -1,4 +1,5 @@
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,13 +22,11 @@ class EvaluationDataset:
     task_name: str
     root: Path
     instruction: str
-    max_steps: int
+    mean_query_steps: float
     episodes: list[EvaluationEpisode]
 
     @classmethod
-    def load(
-        cls, task_name: str, task_instances_root: str | Path, max_steps: int | None = None
-    ) -> "EvaluationDataset":
+    def load(cls, task_name: str, task_instances_root: str | Path) -> "EvaluationDataset":
         root = Path(task_instances_root).resolve()
         metadata_dir = root / "metadata"
         with (metadata_dir / "task.jsonl").open() as stream:
@@ -37,12 +36,9 @@ class EvaluationDataset:
             raise ValueError(f"Expected one task entry for {task_name!r} in {metadata_dir / 'task.jsonl'}")
         task = matches[0]
 
-        if max_steps is None:
-            resolved_max_steps = int(task["max_steps"])
-        else:
-            if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
-                raise ValueError(f"max_steps must be a positive integer, got {max_steps!r}")
-            resolved_max_steps = max_steps
+        mean = task.get("mean_query_steps")
+        if isinstance(mean, bool) or not isinstance(mean, (int, float)) or not math.isfinite(mean) or mean <= 0:
+            raise ValueError(f"Invalid mean_query_steps for {task_name}: {mean!r}")
 
         metadata = Path("metadata") / task_name
         episodes_metadata = read_json(root / metadata / "test_episodes.json")
@@ -65,7 +61,7 @@ class EvaluationDataset:
             task_name=task_name,
             root=root,
             instruction=task["task"],
-            max_steps=resolved_max_steps,
+            mean_query_steps=mean,
             episodes=episodes,
         )
 

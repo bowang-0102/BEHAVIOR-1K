@@ -401,7 +401,6 @@ def test_reused_session_prepare_anti_leakage_build_compose_and_test_only_pack(tm
     split_path = session.paths.session_dir / "test_split.json"
     split_obj = read_json(split_path)
     split_obj["verified_replay_revisions"] = ["testrev"]
-    split_obj["max_steps"] = 1800
     write_json_atomic(split_path, split_obj)
 
     train_out, inst_out = pack_single_task(l3_root, split_path=split_path)
@@ -411,5 +410,9 @@ def test_reused_session_prepare_anti_leakage_build_compose_and_test_only_pack(tm
 
     eval_ds = EvaluationDataset.load(t_l3.task_name, inst_out)
     assert len(eval_ds.episodes) == 1
-    assert eval_ds.max_steps == 1800
+    start, end = ann["segments"][-1]["frames"]
+    row = json.loads((inst_out / "metadata" / "task.jsonl").read_text())
+    assert row["mean_query_steps"] == end - start
+    assert "max_steps" not in row
+    assert eval_ds.mean_query_steps == end - start
     assert eval_ds.episodes[0].query_start_frame == recipe["output"]["query_start_frame"]

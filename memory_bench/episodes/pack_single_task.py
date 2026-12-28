@@ -4,7 +4,6 @@ import argparse
 import fcntl
 import filecmp
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -40,7 +39,6 @@ TEST_START_INDEX = 100
 CAMERAS = ("zed_link_camera_0", "left_realsense_link_camera_0", "right_realsense_link_camera_0")
 OBSERVATION_COLUMNS = ["frame_index", "timestamp", "observation.state"]
 PROPRIOCEPTION_DIM = 61
-EVAL_TIMEOUT_MULTIPLIER = 1.5
 
 
 @dataclass(frozen=True)
@@ -413,9 +411,8 @@ def _build_catalog_and_legacy_files(
     *,
     is_full_train: bool,
     test_query_lengths: list[int] | None = None,
-    explicit_max_steps: int | None = None,
     primary_session: str | None = None,
-) -> tuple[str, list[Path], list[Path]]:
+) -> tuple[str, list[Path]]:
     """Build updated ``metadata/task.jsonl`` content and collect matching legacy metadata files."""
     task_name = task.task_name
     catalog_file = layout.instances / layout.catalog_path
@@ -430,7 +427,7 @@ def _build_catalog_and_legacy_files(
             "task_index": row["task_index"],
             "task_name": row["task_name"],
             "task": row["task"],
-            "max_steps": row.get("max_steps"),
+            "mean_query_steps": row["mean_query_steps"],
         }
         for row in rows
     }
@@ -453,40 +450,25 @@ def _build_catalog_and_legacy_files(
         for p in (old_episodes, flat_metadata / "test_episodes.json")
         if p.is_file() and read_json(p)["task_name"] == task_name
     ]
-    legacy_files = list(flat_manifests)
 
-    settings_path = flat_metadata / "evaluation.json"
-    saved_budget = saved["max_steps"] if saved else None
-    if settings_path.is_file():
-        settings = read_json(settings_path)
-        if settings["task_name"] == task_name:
-            legacy_files.append(settings_path)
-            if saved_budget is not None and saved_budget != settings["max_steps"]:
-                raise FileExistsError(f"Existing evaluation budgets differ for {task_name}")
-            saved_budget = settings["max_steps"]
-
-    task_row["max_steps"] = saved_budget
-    if is_full_train and train_query_lengths:
-        task_row["max_steps"] = math.ceil(
-            EVAL_TIMEOUT_MULTIPLIER * sum(train_query_lengths) / len(train_query_lengths)
-        )
-    elif explicit_max_steps is not None:
-        task_row["max_steps"] = int(explicit_max_steps)
-    elif task_row["max_steps"] is None:
-        if primary_session and primary_session in by_name and by_name[primary_session].get("max_steps") is not None:
-            task_row["max_steps"] = by_name[primary_session]["max_steps"]
-        elif test_query_lengths:
-            task_row["max_steps"] = math.ceil(
-                EVAL_TIMEOUT_MULTIPLIER * sum(test_query_lengths) / len(test_query_lengths)
-            )
-    if (saved and saved["task"] != task.query_instruction) or (
-        saved_budget is not None and saved_budget != task_row["max_steps"]
-    ):
+    # Publish the unrounded Query length. The evaluator owns the time limit.
+    if saved and not is_full_train:
+        mean_steps = saved["mean_query_steps"]
+    elif train_query_lengths:
+        mean_steps = sum(train_query_lengths) / len(train_query_lengths)
+    elif primary_session and primary_session in by_name:
+        mean_steps = by_name[primary_session]["mean_query_steps"]
+    elif test_query_lengths:
+        mean_steps = sum(test_query_lengths) / len(test_query_lengths)
+    else:
+        raise ValueError(f"No Query lengths available for {task_name}")
+    task_row["mean_query_steps"] = mean_steps
+    if saved and saved != task_row:
         raise FileExistsError(f"Existing evaluation settings differ for {task_name}")
 
     by_name[task_name] = task_row
     catalog_text = "".join(json.dumps(row) + "\n" for row in by_name.values())
-    return catalog_text, flat_manifests, legacy_files
+    return catalog_text, flat_manifests
 
 
 def _verify_existing_test_release(
@@ -847,7 +829,6 @@ def pack_single_task(
     dataset_root: str | Path | None = None,
     split_path: str | Path = SPLIT,
     release_root: str | Path | None = None,
-    max_steps: int | None = None,
 ) -> tuple[Path | None, Path]:
     split = read_json(split_path)
     task = get_task(split["task_name"])
@@ -988,30 +969,26 @@ def pack_single_task(
         (build / layout.episodes_path).write_text(json.dumps(meta, indent=2) + "\n")
         (build / layout.observations_path).write_text(json.dumps(index, indent=2) + "\n")
 
-        explicit_budget = max_steps if max_steps is not None else split.get("max_steps")
-        catalog_text, flat_manifests, legacy_files = _build_catalog_and_legacy_files(
+        catalog_text, flat_manifests = _build_catalog_and_legacy_files(
             layout,
             task,
             train_query_lengths,
             is_full_train=(not is_test_only and train_count == len(train)),
             test_query_lengths=test_query_lengths,
-            explicit_max_steps=explicit_budget,
             primary_session=split.get("primary_session"),
         )
         (build / layout.catalog_path).write_text(catalog_text)
 
-        legacy_files.extend(
-            _verify_existing_test_release(
-                layout=layout,
-                build=build,
-                flat_manifests=flat_manifests,
-                meta=meta,
-                index=index,
-                test_records=test_records,
-                history_build=history_build,
-                histories=histories,
-                reuse_history=reuse_history,
-            )
+        legacy_files = flat_manifests + _verify_existing_test_release(
+            layout=layout,
+            build=build,
+            flat_manifests=flat_manifests,
+            meta=meta,
+            index=index,
+            test_records=test_records,
+            history_build=history_build,
+            histories=histories,
+            reuse_history=reuse_history,
         )
 
         # Publish training dataset and test artifacts atomically (catalog last).
@@ -1054,14 +1031,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--release-root", type=Path, help="Destination for this task's release (default: source root)")
     parser.add_argument("--train-count", type=int, help="Number of training episodes to pack (default: all in split)")
     parser.add_argument("--dataset-root", type=Path, help="Training output directory (required for a subset)")
-    parser.add_argument("--max-steps", type=int, help="Explicit evaluation step budget (for test-only releases without a training split)")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     for path in pack_single_task(
-        args.source_root, args.train_count, args.dataset_root, args.split, args.release_root, args.max_steps
+        args.source_root, args.train_count, args.dataset_root, args.split, args.release_root
     ):
         if path is not None:
             print(path)
