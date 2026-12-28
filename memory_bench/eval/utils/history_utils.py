@@ -20,9 +20,9 @@ class TaskHistory:
             or self.entry["fps"] != EXPECTED_FPS
             or self.entry["videos"].keys() != CAMERA_IMAGE_SIZES.keys()
         ):
-            raise ValueError(f"Unexpected R1Pro observation streams: {entry['observations']}")
+            raise ValueError(f"Unexpected R1Pro observation streams: {entry.get('states')}")
 
-        states = Path(self.entry["observations"])
+        states = Path(self.entry["states"])
         videos = {camera: Path(video["path"]) for camera, video in self.entry["videos"].items()}
         for relative_path in (states, *videos.values()):
             path = self.root / relative_path

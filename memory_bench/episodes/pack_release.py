@@ -70,7 +70,7 @@ def pack_release(release, sources, *, sample_count=None):
                 write_json_atomic(frozen, split)
             print(f"Packing {root.name}", flush=True)
             pack_single_task(root, split_path=frozen, release_root=release)
-        catalog = release / "memory_bench_task_instances/metadata/task.jsonl"
+        catalog = release / "memory_bench_eval/meta/tasks.jsonl"
         indices = {row["task_name"]: row["task_index"] for row in map(json.loads, catalog.read_text().splitlines())}
         if indices != {t.task_name: i for i, t in enumerate(tasks)}:
             raise ValueError("Evaluation task indices differ from training order")

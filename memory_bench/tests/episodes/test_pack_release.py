@@ -68,26 +68,26 @@ def test_reject_split_overlap_before_packing(tmp_path):
 def test_catalog_stores_unrounded_query_mean(tmp_path):
     from types import SimpleNamespace
 
-    from memory_bench.episodes.pack_single_task import _build_catalog_and_legacy_files
+    from memory_bench.episodes.pack_single_task import _build_catalog
     from memory_bench.eval.dataset import EvaluationDataset
 
     task = next(iter(TASKS.values()))
-    layout = SimpleNamespace(instances=tmp_path, catalog_path=Path("metadata/task.jsonl"))
+    layout = SimpleNamespace(eval_root=tmp_path, catalog_path=Path("meta/tasks.jsonl"))
     catalog = tmp_path / layout.catalog_path
     catalog.parent.mkdir()
-    text, _ = _build_catalog_and_legacy_files(
+    text, task_index = _build_catalog(
         layout, task, [10, 10, 11], is_full_train=True, test_query_lengths=[900]
     )
     row = json.loads(text)
+    assert task_index == 0 and row["task_index"] == 0
     assert row["mean_query_steps"] == 31 / 3 and "max_steps" not in row
     catalog.write_text(text)
-    task_dir = catalog.parent / task.task_name
-    write_json(task_dir / "test_episodes.json", {"instances": []})
-    write_json(task_dir / "task_history.json", {"episodes": {}})
+    write_json(catalog.parent / "episodes" / f"{task.task_name}.json", {"episodes": []})
     assert EvaluationDataset.load(task.task_name, tmp_path).mean_query_steps == 31 / 3
 
     nested = SimpleNamespace(task_name="nested", query_instruction="Retrieve")
-    text, _ = _build_catalog_and_legacy_files(
+    text, nested_index = _build_catalog(
         layout, nested, [], is_full_train=False, primary_session=task.task_name, test_query_lengths=[900]
     )
+    assert nested_index == 1
     assert [json.loads(line)["mean_query_steps"] for line in text.splitlines()] == [31 / 3, 31 / 3]

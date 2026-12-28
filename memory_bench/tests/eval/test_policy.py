@@ -71,7 +71,7 @@ def test_local_policy_validates_batched_histories_and_returns_zero_batch(tmp_pat
     history = {
         "num_frames": 1,
         "fps": 30,
-        "observations": state_file.name,
+        "states": state_file.name,
         "videos": {cam: {"path": video_file.name} for cam in CAMERA_IMAGE_SIZES},
     }
 

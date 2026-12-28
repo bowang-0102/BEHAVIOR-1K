@@ -39,6 +39,7 @@ TEST_START_INDEX = 100
 CAMERAS = ("zed_link_camera_0", "left_realsense_link_camera_0", "right_realsense_link_camera_0")
 OBSERVATION_COLUMNS = ["frame_index", "timestamp", "observation.state"]
 PROPRIOCEPTION_DIM = 61
+EVAL_FORMAT_VERSION = "1.0"
 
 
 @dataclass(frozen=True)
@@ -48,24 +49,20 @@ class _ReleaseLayout:
     root: Path
     release: Path
     destination: Path
-    instances: Path
+    eval_root: Path
     scene_dir: Path
-    task_metadata_dir: Path
+    annotation_dir: Path
     history_relative: Path
     history_dir: Path
-    prior_relative: Path
-    prior_index: Path
-    legacy_history: Path
     episodes_path: Path
-    observations_path: Path
     catalog_path: Path
+    info_path: Path
 
     @classmethod
     def build(
         cls,
         source_root: str | Path,
         task_name: str,
-        scene_model: str,
         train_count: int,
         total_train: int,
         dataset_root: str | Path | None,
@@ -75,35 +72,30 @@ class _ReleaseLayout:
         release = Path(release_root).resolve() if release_root is not None else root
         full_dataset = release / f"memory_bench_{task_name.split('_', 1)[0]}_lerobot"
         destination = Path(dataset_root).resolve() if dataset_root else full_dataset
-        instances = release / "memory_bench_task_instances"
-        history_relative = Path("task_history") / task_name
-        legacy_history = release / "memory_bench_history" / task_name
+        eval_root = release / "memory_bench_eval"
+        history_relative = Path("histories") / task_name
 
         if train_count < total_train and destination == full_dataset:
             raise ValueError("Use --dataset-root for a subset; the default directory is for the full training set")
         if (
             root.is_relative_to(destination)
             or release.is_relative_to(destination)
-            or any(destination.is_relative_to(p) for p in (instances, legacy_history.parent, root / "replay_shards"))
+            or any(destination.is_relative_to(p) for p in (eval_root, root / "replay_shards"))
         ):
             raise ValueError(f"Training destination overlaps evaluation or replay inputs: {destination}")
 
-        task_metadata_dir = Path("metadata") / task_name
         return cls(
             root=root,
             release=release,
             destination=destination,
-            instances=instances,
-            scene_dir=Path("scenes") / scene_model / "json" / f"{task_name}_instances",
-            task_metadata_dir=task_metadata_dir,
+            eval_root=eval_root,
+            scene_dir=Path("scenes") / task_name,
+            annotation_dir=Path("annotations") / task_name,
             history_relative=history_relative,
-            history_dir=instances / history_relative,
-            prior_relative=Path("prior_observations") / task_name,
-            prior_index=Path("metadata/prior_observations.json"),
-            legacy_history=legacy_history,
-            episodes_path=task_metadata_dir / "test_episodes.json",
-            observations_path=task_metadata_dir / "task_history.json",
-            catalog_path=Path("metadata/task.jsonl"),
+            history_dir=eval_root / history_relative,
+            episodes_path=Path("meta/episodes") / f"{task_name}.json",
+            catalog_path=Path("meta/tasks.jsonl"),
+            info_path=Path("meta/info.json"),
         )
 
 
@@ -177,7 +169,7 @@ def pack_history_episode(
     reuse: bool,
 ) -> dict[str, Any]:
     """Write or verify one history and return paths relative to the published test bundle."""
-    public_dir = Path("task_history") / annotation["session_id"] / episode_dir.name
+    public_dir = Path("histories") / annotation["session_id"] / episode_dir.name
     info = read_json(shard / "meta/info.json")
     fps = info["fps"]
     length = annotation["total_frames"]
@@ -221,13 +213,11 @@ def pack_history_episode(
         raise ValueError(f"Unexpected R1Pro proprioception layout: {data_path}")
 
     videos_dir = episode_dir / "videos"
-    states_dir = episode_dir / "states"
     if not reuse:
         episode_dir.mkdir()
         videos_dir.mkdir()
-        states_dir.mkdir()
 
-    obs_path = states_dir / "observations.parquet"
+    obs_path = episode_dir / "states.parquet"
     if reuse:
         if not pq.read_table(obs_path).equals(history, check_metadata=True):
             raise ValueError(f"Existing observations differ from source history: {obs_path}")
@@ -264,8 +254,7 @@ def pack_history_episode(
         }
 
     if (
-        set(episode_dir.iterdir()) != {videos_dir, states_dir}
-        or set(states_dir.iterdir()) != {obs_path}
+        set(episode_dir.iterdir()) != {videos_dir, obs_path}
         or {p.name for p in videos_dir.iterdir()} != {f"{camera}.mp4" for camera in CAMERAS}
     ):
         raise ValueError(f"Unexpected files in public history: {episode_dir}")
@@ -273,7 +262,7 @@ def pack_history_episode(
     return {
         "num_frames": frame_count,
         "fps": fps,
-        "observations": (public_dir / "states" / obs_path.name).as_posix(),
+        "states": (public_dir / obs_path.name).as_posix(),
         "videos": videos,
     }
 
@@ -325,16 +314,34 @@ def _verify_training_release(
         raise ValueError(f"Existing training release has different totals: {destination}")
 
 
-def _resolve_existing_history(layout: _ReleaseLayout, task_name: str) -> Path | None:
-    """Locate an already-published history directory across current and legacy layouts."""
-    candidates = [
-        path
-        for path in (layout.history_dir, layout.legacy_history, layout.instances / layout.prior_relative)
-        if path.exists()
-    ]
-    if len(candidates) > 1:
-        raise FileExistsError(f"Multiple history directories found for {task_name}")
-    return candidates[0] if candidates else None
+def _load_catalog_rows(catalog_file: Path) -> tuple[dict[str, dict[str, Any]], set[int]]:
+    """Load published ``meta/tasks.jsonl`` rows keyed by task name and validate uniqueness."""
+    rows = (
+        [json.loads(line) for line in catalog_file.read_text().splitlines() if line.strip()]
+        if catalog_file.exists()
+        else []
+    )
+    by_name = {
+        row["task_name"]: {
+            "task_index": row["task_index"],
+            "task_name": row["task_name"],
+            "task": row["task"],
+            "mean_query_steps": row["mean_query_steps"],
+        }
+        for row in rows
+    }
+    indices = {row["task_index"] for row in rows}
+    if len(by_name) != len(rows) or len(indices) != len(rows):
+        raise ValueError(f"Duplicate task name or index in {catalog_file}")
+    return by_name, indices
+
+
+def _resolve_task_index(catalog_file: Path, task_name: str) -> int:
+    """Return the published task_index for ``task_name``, or allocate the next dense index."""
+    by_name, indices = _load_catalog_rows(catalog_file)
+    if task_name in by_name:
+        return int(by_name[task_name]["task_index"])
+    return max(indices, default=-1) + 1
 
 
 def _stage_test_episode(
@@ -342,17 +349,18 @@ def _stage_test_episode(
     shard: Path,
     recipe: dict[str, Any],
     annotation: dict[str, Any],
-    task: Any,
     variant: dict[str, Any],
+    task_index: int,
     episode_id: str,
     episode_metadata: dict[str, Any],
     test_index: int,
+    scene_model: str,
     build: Path,
     history_build: Path,
     *,
     reuse_history: bool,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Validate and stage one test episode's scenes and observation-only history."""
+    """Validate and stage one test episode's annotation, scenes, and observation-only history."""
     output = recipe["output"]
     query = annotation["segments"][-1]
     query_frame = output["query_start_frame"]
@@ -363,24 +371,43 @@ def _stage_test_episode(
     ):
         raise ValueError(f"Query boundary differs from the replay annotation: {episode_id}")
 
+    shard_info = read_json(shard / "meta/info.json")
+    eval_info = {
+        "format_version": EVAL_FORMAT_VERSION,
+        "fps": shard_info["fps"],
+        "robot_type": shard_info["robot_type"],
+        "state_dim": PROPRIOCEPTION_DIM,
+        "cameras": list(CAMERAS),
+    }
+
     test_id = f"episode_{test_index:08d}"
     record: dict[str, Any] = {
         "episode_index": test_index,
         "episode_id": test_id,
         **episode_metadata,
-        "scene_model": task.scene_model,
+        "scene_model": scene_model,
         "query_start_frame": query_frame,
     }
 
+    published_annotation = deepcopy(annotation)
+    published_annotation["episode_index"] = test_index
+    published_annotation["task_index"] = task_index
+    published_annotation.pop("episode_id", None)
+    published_annotation.pop("instance_id", None)
+    validate_annotations(published_annotation)
+    ann_rel_path = layout.annotation_dir / f"{test_id}.json"
+    (build / ann_rel_path).write_text(json.dumps(published_annotation, indent=2) + "\n")
+    record["annotation_file"] = ann_rel_path.as_posix()
+
     instance_id = recipe["instance_id"]
-    for key, field, suffix in (
-        ("replay_scene", "replay_scene_file", "scene"),
-        ("query_start", "query_start_scene_file", "query_start"),
+    for key, field, src_suffix, dst_suffix in (
+        ("replay_scene", "replay_start_scene_file", "scene", "replay_start"),
+        ("query_start", "query_start_scene_file", "query_start", "query_start"),
     ):
         src = layout.root / output[key]
-        if src.name != f"{episode_id}_{suffix}.json":
+        if src.name != f"{episode_id}_{src_suffix}.json":
             raise ValueError(f"Wrong {key} file for {episode_id}: {src}")
-        rel_path = layout.scene_dir / f"{test_id}_{suffix}.json"
+        rel_path = layout.scene_dir / f"{test_id}_{dst_suffix}.json"
         record[field] = rel_path.as_posix()
 
         if key == "query_start":
@@ -394,17 +421,17 @@ def _stage_test_episode(
                 raise ValueError(f"Query variant differs from instance {instance_id}")
         shutil.copyfile(src, build / rel_path)
 
-    history_entry = pack_history_episode(
+    record["history"] = pack_history_episode(
         shard,
         annotation,
         history_build / test_id,
         query_frame,
         reuse=reuse_history,
     )
-    return record, history_entry
+    return record, eval_info
 
 
-def _build_catalog_and_legacy_files(
+def _build_catalog(
     layout: _ReleaseLayout,
     task: Any,
     train_query_lengths: list[int],
@@ -412,44 +439,18 @@ def _build_catalog_and_legacy_files(
     is_full_train: bool,
     test_query_lengths: list[int] | None = None,
     primary_session: str | None = None,
-) -> tuple[str, list[Path]]:
-    """Build updated ``metadata/task.jsonl`` content and collect matching legacy metadata files."""
+) -> tuple[str, int]:
+    """Build updated ``meta/tasks.jsonl`` content and return ``(catalog_text, task_index)``."""
     task_name = task.task_name
-    catalog_file = layout.instances / layout.catalog_path
-    rows = (
-        [json.loads(line) for line in catalog_file.read_text().splitlines() if line.strip()]
-        if catalog_file.exists()
-        else []
-    )
-    # Older catalogs also stored the two manifest paths, now fixed by task name.
-    by_name = {
-        row["task_name"]: {
-            "task_index": row["task_index"],
-            "task_name": row["task_name"],
-            "task": row["task"],
-            "mean_query_steps": row["mean_query_steps"],
-        }
-        for row in rows
-    }
-    indices = {row["task_index"] for row in rows}
-    if len(by_name) != len(rows) or len(indices) != len(rows):
-        raise ValueError(f"Duplicate task name or index in {catalog_file}")
+    by_name, indices = _load_catalog_rows(layout.eval_root / layout.catalog_path)
 
     saved = by_name.get(task_name)
+    task_index = int(saved["task_index"]) if saved else max(indices, default=-1) + 1
     task_row: dict[str, Any] = {
-        "task_index": saved["task_index"] if saved else max(indices, default=-1) + 1,
+        "task_index": task_index,
         "task_name": task_name,
         "task": task.query_instruction,
     }
-
-    # Flat manifests belong to the task named in the old single-task release.
-    flat_metadata = layout.instances / "metadata"
-    old_episodes = flat_metadata / "instances.json"
-    flat_manifests = [
-        p
-        for p in (old_episodes, flat_metadata / "test_episodes.json")
-        if p.is_file() and read_json(p)["task_name"] == task_name
-    ]
 
     # Publish the unrounded Query length. The evaluator owns the time limit.
     if saved and not is_full_train:
@@ -468,78 +469,48 @@ def _build_catalog_and_legacy_files(
 
     by_name[task_name] = task_row
     catalog_text = "".join(json.dumps(row) + "\n" for row in by_name.values())
-    return catalog_text, flat_manifests
+    return catalog_text, task_index
+
+
+def _verify_matching_dir(staged_dir: Path, published_dir: Path, label: str) -> None:
+    expected_names = {p.name for p in staged_dir.iterdir()}
+    if expected_names != {p.name for p in published_dir.iterdir()} or any(
+        not filecmp.cmp(staged_dir / name, published_dir / name, shallow=False)
+        for name in expected_names
+    ):
+        raise FileExistsError(f"Existing {label} differ from the frozen release: {published_dir}")
 
 
 def _verify_existing_test_release(
     layout: _ReleaseLayout,
     build: Path,
-    flat_manifests: list[Path],
-    meta: dict[str, Any],
-    index: dict[str, Any],
+    eval_info: dict[str, Any],
+    episodes_manifest: dict[str, Any],
     test_records: list[dict[str, Any]],
     history_build: Path,
-    histories: dict[str, Any],
     *,
     reuse_history: bool,
-) -> list[Path]:
-    """Verify any already-published test artifacts match the newly staged build and return legacy index files."""
-    flat_metadata = layout.instances / "metadata"
-    old_episodes = flat_metadata / "instances.json"
-    old_index = history_build / "index.json"
+) -> None:
+    """Verify any already-published eval artifacts match the newly staged build."""
+    info_file = layout.eval_root / layout.info_path
+    if info_file.exists() and read_json(info_file) != eval_info:
+        raise FileExistsError(f"Existing eval info differs from the frozen release: {info_file}")
 
-    for manifest in (*flat_manifests, layout.instances / layout.episodes_path):
-        if not manifest.exists():
-            continue
-        previous = read_json(manifest)
-        for row, expected_row in zip(previous["instances"], test_records):
-            if manifest == old_episodes:
-                row.pop("source_episode_id", None)
-                row.pop("instance_id", None)
-            # Backfill missing fields only. The full comparison also checks episode identity and order.
-            for field in ("variant_id", "segment_order"):
-                row.setdefault(field, expected_row[field])
-        if previous != meta:
-            raise FileExistsError(f"Existing test episodes differ from the frozen release: {manifest}")
+    episodes_file = layout.eval_root / layout.episodes_path
+    if episodes_file.exists() and read_json(episodes_file) != episodes_manifest:
+        raise FileExistsError(f"Existing eval episodes manifest differs from the frozen release: {episodes_file}")
 
-    published_scenes = layout.instances / layout.scene_dir
+    published_scenes = layout.eval_root / layout.scene_dir
     if published_scenes.exists():
-        expected_names = {p.name for p in (build / layout.scene_dir).iterdir()}
-        if expected_names != {p.name for p in published_scenes.iterdir()} or any(
-            not filecmp.cmp(build / layout.scene_dir / name, published_scenes / name, shallow=False)
-            for name in expected_names
-        ):
-            raise FileExistsError(f"Existing test scenes differ from the frozen release: {published_scenes}")
+        _verify_matching_dir(build / layout.scene_dir, published_scenes, "test scenes")
 
-    history_indices = [layout.instances / layout.observations_path]
-    old_indices = [(old_index, Path("."))]
-    extra_legacy_files: list[Path] = []
-    if flat_manifests:
-        history_indices.append(flat_metadata / "task_history.json")
-        old_indices.append((layout.instances / layout.prior_index, layout.prior_relative))
-        extra_legacy_files.extend([flat_metadata / "task_history.json", layout.instances / layout.prior_index])
-
-    for path in history_indices:
-        if path.exists() and read_json(path) != index:
-            raise FileExistsError(f"Existing observation index differs from the frozen release: {path}")
-    for path, base in old_indices:
-        if not path.exists():
-            continue
-        previous = read_json(path)
-        for episode in previous["episodes"].values():
-            states = Path(episode["observations"]).relative_to(base)
-            episode["observations"] = (layout.history_relative / states).as_posix()
-            for stream in episode["videos"].values():
-                video = Path(stream["path"]).relative_to(base)
-                stream["path"] = (layout.history_relative / video).as_posix()
-        if previous != index:
-            raise FileExistsError(f"Existing observation index differs from the frozen release: {path}")
+    published_annotations = layout.eval_root / layout.annotation_dir
+    if published_annotations.exists():
+        _verify_matching_dir(build / layout.annotation_dir, published_annotations, "test annotations")
 
     if reuse_history:
-        if {p.name for p in history_build.iterdir() if p != old_index} != set(histories):
+        if {p.name for p in history_build.iterdir()} != {record["episode_id"] for record in test_records}:
             raise FileExistsError(f"Existing test history differs from the frozen release: {history_build}")
-
-    return extra_legacy_files
 
 
 def _remap_stats(stats, frame_offset, episode_offset, task_index):
@@ -850,7 +821,6 @@ def pack_single_task(
     layout = _ReleaseLayout.build(
         source_root=source_root,
         task_name=task_name,
-        scene_model=task.scene_model,
         train_count=train_count,
         total_train=len(train),
         dataset_root=dataset_root,
@@ -864,7 +834,7 @@ def pack_single_task(
     shard_inputs: list[tuple[int, Any, Path, set[str]]] = []
     source_episodes: list[dict[str, Any]] = []
     test_records: list[dict[str, Any]] = []
-    histories: dict[str, Any] = {}
+    eval_info: dict[str, Any] | None = None
     train_query_lengths: list[int] = []
     test_query_lengths: list[int] = []
     seen_instances: set[int] = set()
@@ -876,16 +846,18 @@ def pack_single_task(
         stack.callback(os.close, lock_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
+        task_index = _resolve_task_index(layout.eval_root / layout.catalog_path, task_name)
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".memory-bench-pack-", dir=layout.release)))
-        existing_history = _resolve_existing_history(layout, task_name)
-        reuse_history = existing_history is not None
+        reuse_history = layout.history_dir.exists()
 
-        build = tmp / layout.instances.name
-        history_build = existing_history if existing_history is not None else tmp / task_name
+        build = tmp / layout.eval_root.name
+        history_build = layout.history_dir if reuse_history else tmp / task_name
         if not reuse_history:
             history_build.mkdir()
         (build / layout.scene_dir).mkdir(parents=True)
-        (build / layout.task_metadata_dir).mkdir(parents=True)
+        (build / layout.annotation_dir).mkdir(parents=True)
+        (build / layout.episodes_path.parent).mkdir(parents=True)
+        (build / layout.catalog_path.parent).mkdir(parents=True, exist_ok=True)
 
         # Validate every split episode and separate training shards from staged test artifacts.
         for number in train[:train_count] + test:
@@ -937,39 +909,46 @@ def pack_single_task(
                 continue
 
             test_index = max(TEST_START_INDEX, len(train)) + len(test_records)
-            record, history_entry = _stage_test_episode(
+            record, shard_eval_info = _stage_test_episode(
                 layout=layout,
                 shard=shard,
                 recipe=recipe,
                 annotation=annotation,
-                task=task,
                 variant=variant,
+                task_index=task_index,
                 episode_id=episode_id,
                 episode_metadata=episode_metadata,
                 test_index=test_index,
+                scene_model=task.scene_model,
                 build=build,
                 history_build=history_build,
                 reuse_history=reuse_history,
             )
+            if eval_info is None:
+                eval_info = shard_eval_info
+            elif shard_eval_info != eval_info:
+                raise ValueError(f"Shard eval info differs for {episode_id}: {shard_eval_info} != {eval_info}")
             test_query_lengths.append(query["frames"][1] - query["frames"][0])
             test_records.append(record)
-            histories[record["episode_id"]] = history_entry
 
-        # Stage test manifests and updated catalog, then verify against any existing published release.
-        meta = {
+        if eval_info is None:
+            raise ValueError(f"No test episodes available to pack for {task_name}")
+
+        # Stage eval metadata and updated catalog, then verify against any existing published release.
+        episodes_manifest = {
             "task_name": task_name,
-            "path_base": "memory_bench_task_instances/",
+            "path_base": "memory_bench_eval/",
             "fields": {
-                "replay_scene_file": "Full scene used with the composed trajectory to replay the episode from its start.",
+                "annotation_file": "Full episode annotation matching the training annotation schema.",
+                "replay_start_scene_file": "Full scene used with the composed trajectory to replay the episode from its start.",
                 "query_start_scene_file": "World state immediately before the expert's first Query action.",
             },
-            "instances": test_records,
+            "episodes": test_records,
         }
-        index = {"episodes": histories}
-        (build / layout.episodes_path).write_text(json.dumps(meta, indent=2) + "\n")
-        (build / layout.observations_path).write_text(json.dumps(index, indent=2) + "\n")
+        (build / layout.info_path).write_text(json.dumps(eval_info, indent=2) + "\n")
+        (build / layout.episodes_path).write_text(json.dumps(episodes_manifest, indent=2) + "\n")
 
-        catalog_text, flat_manifests = _build_catalog_and_legacy_files(
+        catalog_text, resolved_task_index = _build_catalog(
             layout,
             task,
             train_query_lengths,
@@ -977,21 +956,21 @@ def pack_single_task(
             test_query_lengths=test_query_lengths,
             primary_session=split.get("primary_session"),
         )
+        if resolved_task_index != task_index:
+            raise ValueError(f"Task index mismatch for {task_name}: {resolved_task_index} != {task_index}")
         (build / layout.catalog_path).write_text(catalog_text)
 
-        legacy_files = flat_manifests + _verify_existing_test_release(
+        _verify_existing_test_release(
             layout=layout,
             build=build,
-            flat_manifests=flat_manifests,
-            meta=meta,
-            index=index,
+            eval_info=eval_info,
+            episodes_manifest=episodes_manifest,
             test_records=test_records,
             history_build=history_build,
-            histories=histories,
             reuse_history=reuse_history,
         )
 
-        # Publish training dataset and test artifacts atomically (catalog last).
+        # Publish training dataset and eval artifacts atomically (catalog last).
         if not is_test_only:
             if layout.destination.exists():
                 _verify_training_release(layout.destination, source_episodes, shard_inputs)
@@ -1002,26 +981,24 @@ def pack_single_task(
             layout.history_dir.parent.mkdir(parents=True, exist_ok=True)
             history_build.rename(layout.history_dir)
 
-        published_scenes = layout.instances / layout.scene_dir
+        published_scenes = layout.eval_root / layout.scene_dir
         if not published_scenes.exists():
             published_scenes.parent.mkdir(parents=True, exist_ok=True)
             (build / layout.scene_dir).rename(published_scenes)
 
-        (layout.instances / layout.task_metadata_dir).mkdir(parents=True, exist_ok=True)
-        for rel_path in (layout.episodes_path, layout.observations_path, layout.catalog_path):
-            target = layout.instances / rel_path
+        published_annotations = layout.eval_root / layout.annotation_dir
+        if not published_annotations.exists():
+            published_annotations.parent.mkdir(parents=True, exist_ok=True)
+            (build / layout.annotation_dir).rename(published_annotations)
+
+        for rel_path in (layout.info_path, layout.episodes_path, layout.catalog_path):
+            target = layout.eval_root / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists() or not filecmp.cmp(build / rel_path, target, shallow=False):
                 (build / rel_path).replace(target)
 
-        for path in reversed(legacy_files):
-            path.unlink(missing_ok=True)
-        (layout.history_dir / "index.json").unlink(missing_ok=True)
-        for parent in (layout.legacy_history.parent, layout.instances / layout.prior_relative.parent):
-            if parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-
     # Preserve the Python return contract for existing callers.
-    return (None if is_test_only else layout.destination), layout.instances
+    return (None if is_test_only else layout.destination), layout.eval_root
 
 
 def parse_args() -> argparse.Namespace:

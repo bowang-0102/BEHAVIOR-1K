@@ -10,7 +10,6 @@ from memory_bench.episodes.pack_single_task import (
     CAMERAS,
     OBSERVATION_COLUMNS,
     _ReleaseLayout,
-    _resolve_existing_history,
     pack_history_episode,
 )
 
@@ -56,18 +55,18 @@ def test_history_ends_before_query_and_contains_only_observations(tmp_path, bfra
     (shard / "meta/omnigibson.json").write_text(json.dumps({"cam_intrinsics": intrinsics}))
 
     annotation = {"session_id": "test_task", "total_frames": total, "fps": fps}
-    task_dir = tmp_path / "task_history/test_task"
+    task_dir = tmp_path / "histories/test_task"
     task_dir.mkdir(parents=True)
     dest = task_dir / "episode_00000100"
     index = pack_history_episode(shard, annotation, dest, boundary, reuse=False)
     assert index == pack_history_episode(shard, annotation, dest, boundary, reuse=True)
-    assert set(dest.iterdir()) == {dest / "states", dest / "videos"}
-    assert index["observations"] == f"task_history/test_task/{dest.name}/states/observations.parquet"
-    history = pq.read_table(tmp_path / index["observations"])
+    assert set(dest.iterdir()) == {dest / "states.parquet", dest / "videos"}
+    assert index["states"] == f"histories/test_task/{dest.name}/states.parquet"
+    history = pq.read_table(tmp_path / index["states"])
     assert history.equals(obs.select(OBSERVATION_COLUMNS).slice(0, boundary))
     assert history.schema.metadata is None
     for camera, stream in index["videos"].items():
-        assert stream["path"] == f"task_history/test_task/{dest.name}/videos/{camera}.mp4"
+        assert stream["path"] == f"histories/test_task/{dest.name}/videos/{camera}.mp4"
         video = tmp_path / stream["path"]
         # Independently decode every display frame, including a cut inside a GOP.
         decode = ["ffmpeg", "-v", "error", "-i"]
@@ -130,32 +129,30 @@ def test_history_rejects_drifted_timestamps_and_variable_length_state(tmp_path):
         pack_history_episode(varlen_shard, annotation, tmp_path / "out_varlen", boundary, reuse=False)
 
 
-@pytest.mark.parametrize(
-    "pair",
-    [
-        ("history_dir", "legacy_history"),
-        ("history_dir", "prior_dir"),
-        ("legacy_history", "prior_dir"),
-    ],
-)
-def test_resolve_existing_history_rejects_multiple_directories(tmp_path, pair):
+def test_release_layout_uses_memory_bench_eval_and_rejects_overlap(tmp_path):
     task_name = "mb001_test_task"
+    release_root = tmp_path / "release"
     layout = _ReleaseLayout.build(
         source_root=tmp_path / "src",
         task_name=task_name,
-        scene_model="house_double_floor_upper",
         train_count=1,
         total_train=1,
         dataset_root=None,
-        release_root=tmp_path / "release",
+        release_root=release_root,
     )
-    paths = {
-        "history_dir": layout.history_dir,
-        "legacy_history": layout.legacy_history,
-        "prior_dir": layout.instances / layout.prior_relative,
-    }
-    for key in pair:
-        paths[key].mkdir(parents=True)
+    assert layout.eval_root == (release_root / "memory_bench_eval").resolve()
+    assert layout.scene_dir == layout.annotation_dir.parent.parent / "scenes" / task_name
+    assert layout.history_dir == layout.eval_root / "histories" / task_name
+    assert layout.episodes_path.as_posix() == f"meta/episodes/{task_name}.json"
+    assert layout.catalog_path.as_posix() == "meta/tasks.jsonl"
+    assert layout.info_path.as_posix() == "meta/info.json"
 
-    with pytest.raises(FileExistsError, match="Multiple history directories found"):
-        _resolve_existing_history(layout, task_name)
+    with pytest.raises(ValueError, match="overlaps evaluation"):
+        _ReleaseLayout.build(
+            source_root=tmp_path / "src",
+            task_name=task_name,
+            train_count=1,
+            total_train=1,
+            dataset_root=release_root / "memory_bench_eval" / "nested",
+            release_root=release_root,
+        )

@@ -28,8 +28,8 @@ class EvaluationPolicy(Protocol):
 class LocalPolicy:
     """Zero-action local policy for interface and smoke checks."""
 
-    def __init__(self, history_root: str | Path) -> None:
-        self.root = Path(history_root)
+    def __init__(self, eval_root: str | Path) -> None:
+        self.root = Path(eval_root)
         self.num_envs = 1
         self.histories: list[TaskHistory | None] = []
 

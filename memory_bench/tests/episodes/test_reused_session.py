@@ -359,7 +359,7 @@ def test_reused_session_prepare_anti_leakage_build_compose_and_test_only_pack(tm
     assert ann["memory_spans"][0]["key_id"] == "key_1"
     assert ann["memory_spans"][0]["query_id"] == "query"
 
-    # 4. Verify test-only pack_single_task publishes memory_bench_task_instances without training LeRobot dataset
+    # 4. Verify test-only pack_single_task publishes memory_bench_eval without training LeRobot dataset
     ep_id = "episode_00000000"
     shard = l3_root / "replay_shards" / t_l3.task_name / ep_id
     total_frames = recipe["output"]["total_frames"]
@@ -405,14 +405,39 @@ def test_reused_session_prepare_anti_leakage_build_compose_and_test_only_pack(tm
 
     train_out, inst_out = pack_single_task(l3_root, split_path=split_path)
     assert train_out is None
-    assert (inst_out / "metadata" / t_l3.task_name / "test_episodes.json").is_file()
-    assert (inst_out / "metadata" / t_l3.task_name / "task_history.json").is_file()
+    assert inst_out.name == "memory_bench_eval"
+    assert (inst_out / "meta" / "info.json").is_file()
+    assert (inst_out / "meta" / "tasks.jsonl").is_file()
+    assert (inst_out / "meta" / "episodes" / f"{t_l3.task_name}.json").is_file()
+    ann_path = inst_out / "annotations" / t_l3.task_name / "episode_00000100.json"
+    assert ann_path.is_file()
+    assert (inst_out / "scenes" / t_l3.task_name / "episode_00000100_replay_start.json").is_file()
+    assert (inst_out / "scenes" / t_l3.task_name / "episode_00000100_query_start.json").is_file()
+    hist_dir = inst_out / "histories" / t_l3.task_name / "episode_00000100"
+    assert (hist_dir / "states.parquet").is_file()
+    for cam in CAMERAS:
+        assert (hist_dir / "videos" / f"{cam}.mp4").is_file()
+
+    pub_ann = read_json(ann_path)
+    validate_annotations(pub_ann)
+    assert pub_ann["episode_index"] == 100
+    assert pub_ann["task_index"] == 0
+    assert "episode_id" not in pub_ann and "instance_id" not in pub_ann
+    assert pub_ann["segments"] == ann["segments"]
+    assert pub_ann["memory_spans"] == ann["memory_spans"]
 
     eval_ds = EvaluationDataset.load(t_l3.task_name, inst_out)
     assert len(eval_ds.episodes) == 1
     start, end = ann["segments"][-1]["frames"]
-    row = json.loads((inst_out / "metadata" / "task.jsonl").read_text())
+    row = json.loads((inst_out / "meta" / "tasks.jsonl").read_text())
     assert row["mean_query_steps"] == end - start
     assert "max_steps" not in row
     assert eval_ds.mean_query_steps == end - start
     assert eval_ds.episodes[0].query_start_frame == recipe["output"]["query_start_frame"]
+
+    # Re-running is idempotent, and tampering with published annotations fails verification.
+    assert pack_single_task(l3_root, split_path=split_path) == (None, inst_out)
+    tampered = dict(pub_ann, task="tampered")
+    write_json_atomic(ann_path, tampered)
+    with pytest.raises(FileExistsError, match="test annotations"):
+        pack_single_task(l3_root, split_path=split_path)

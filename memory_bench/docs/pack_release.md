@@ -1,6 +1,6 @@
 # MemoryBench-v1 六任务数据
 
-联合训练使用 `memory_bench_6tasks_lerobot/`。它和六个单任务目录使用相同的训练样本，共 600 条、13,180,501 帧，约 122 小时。训练时只加载联合目录即可。每个任务的 20 条独立测试数据放在 `memory_bench_task_instances/`，其中的历史观测截止到 Query 首帧之前。
+联合训练使用 `memory_bench_6tasks_lerobot/`。它和六个单任务目录使用相同的训练样本，共 600 条、13,180,501 帧，约 122 小时。训练时只加载联合目录即可。每个任务的 20 条独立测试数据放在 `memory_bench_eval/`，其中的历史观测截止到 Query 首帧之前。
 
 ## 加载训练集
 
@@ -35,11 +35,17 @@ MB004 的变体顺序为 A1B1、A1B2、A2B1、A2B2，其他任务为 A、B。各
 - `meta/source_episodes.json` 按训练包中的 episode_index 排列，保存原始编号、变体、片段顺序和模拟器版本。按任务名和原始编号一起追踪样本。
 - `meta/stats.json` 使用 LeRobot 的分片聚合规则。联合包的均值和方差按训练帧数加权。分位数是分片分位数的加权估计。
 - `meta/tasks.jsonl` 保存任务名和 Query 指令。分段指令和记忆区间见 `annotations/task-XXXX/episode_XXXXXXXX.json`，文件名使用包内 episode_index，帧区间左闭右开。
-- 测试包内每个任务的编号从 100 开始，依次对应 split 的 test 列表。场景和历史路径分别记录在 `metadata/<任务名>/test_episodes.json` 和 `metadata/<任务名>/task_history.json`，相对路径以 `memory_bench_task_instances/` 为根。
+- 测试包目录结构为 `memory_bench_eval/{meta,annotations,scenes,histories}/`：
+  - `meta/info.json` 记录格式版本、FPS、机器人类型、本体状态维度和相机列表。
+  - `meta/tasks.jsonl` 保存任务编号、任务名、Query 指令和 `mean_query_steps`。
+  - `meta/episodes/<任务名>.json` 合并每个测试 episode 的注释、场景和历史路径（相对路径以 `memory_bench_eval/` 为根）。
+  - `annotations/<任务名>/episode_XXXXXXXX.json` 与训练集 `annotations/` schema 完全同构，包含完整分段（含 `query` 段）与 `memory_spans`，`episode_index` 从 100 开始，`task_index` 与 `meta/tasks.jsonl` 一致。
+  - `scenes/<任务名>/episode_XXXXXXXX_{replay_start,query_start}.json` 保存回放起点和 Query 起点场景。
+  - `histories/<任务名>/episode_XXXXXXXX/{states.parquet,videos/*.mp4}` 保存截止到 Query 首帧之前的状态和视频。
 
 ## 评测步数
 
-评测包的 `metadata/task.jsonl` 为每个任务保存 `mean_query_steps`。它是训练示范中 Query 片段的平均动作步数，保留小数，不含历史和过渡片段。评测器按 `ceil(mean_query_steps × step_multiplier)` 计算每个 episode 的步数上限。参数 `--step-multiplier` 默认为 `2.0`，可指定正数，例如 `--step-multiplier 1.5`。`run.json` 记录均值、倍数和计算出的 `max_steps`。更换倍数时请使用独立的结果目录。
+评测包的 `meta/tasks.jsonl` 为每个任务保存 `mean_query_steps`。它是训练示范中 Query 片段的平均动作步数，保留小数，不含历史和过渡片段。评测器按 `ceil(mean_query_steps × step_multiplier)` 计算每个 episode 的步数上限。参数 `--step-multiplier` 默认为 `2.0`，可指定正数，例如 `--step-multiplier 1.5`。`run.json` 记录均值、倍数和计算出的 `max_steps`。更换倍数时请使用独立的结果目录。
 
 没有训练集的组合任务优先沿用主任务均值。如果主任务尚未打包，则使用该组合任务自身 Query 示范的平均步数。评测时必须提供有效的 `mean_query_steps`。
 

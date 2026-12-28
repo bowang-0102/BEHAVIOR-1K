@@ -28,12 +28,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
 
     # Task, test instances, and results.
-    parser.add_argument("--task-name", required=True, help="Task name from the published metadata/task.jsonl.")
+    parser.add_argument("--task-name", required=True, help="Task name from the published meta/tasks.jsonl.")
     parser.add_argument(
+        "--eval-root",
         "--task-instances-root",
+        dest="eval_root",
         type=Path,
-        default=Path("outputs/datasets/memory_bench_task_instances"),
-        help="Test bundle root containing metadata/task.jsonl (default: %(default)s).",
+        default=Path("outputs/datasets/memory_bench_eval"),
+        help="Eval bundle root containing meta/tasks.jsonl (default: %(default)s).",
     )
     parser.add_argument(
         "--instance-indices",
@@ -126,7 +128,7 @@ def main() -> None:
     parser = _build_parser()
     args = parse_args(parser)
 
-    dataset = EvaluationDataset.load(args.task_name, args.task_instances_root)
+    dataset = EvaluationDataset.load(args.task_name, args.eval_root)
 
     if args.instance_indices is not None:
         if any(not 0 <= idx < len(dataset.episodes) for idx in args.instance_indices):

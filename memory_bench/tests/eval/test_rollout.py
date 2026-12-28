@@ -52,10 +52,9 @@ class _FakeMetric:
 
 def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    metadata = tmp_path / "outputs/datasets/memory_bench_task_instances/metadata"
-    metadata.mkdir(parents=True)
+    meta = tmp_path / "outputs/datasets/memory_bench_eval/meta"
+    (meta / "episodes").mkdir(parents=True)
     episodes = []
-    histories = {}
     policy_root = tmp_path / "policy"
     policy_root.mkdir()
     for i in [104, 100, 120]:
@@ -70,39 +69,33 @@ def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeyp
                 "query_start_scene_file": filename,
                 "variant_id": "B",
                 "segment_order": ["key_1", "query"],
+                "history": {
+                    "num_frames": 1,
+                    "fps": 30,
+                    "states": filename,
+                    "videos": {k: {"path": filename} for k in CAMERA_IMAGE_SIZES},
+                },
             }
         )
-        histories[episode_id] = {
-            "num_frames": 1,
-            "fps": 30,
-            "observations": filename,
-            "videos": {k: {"path": filename} for k in CAMERA_IMAGE_SIZES},
-        }
     rows = []
     for index, name in enumerate(["task_a", "task_b"]):
         mean = 1.5 if name == "task_a" else 1270.76
         rows.append({"task_index": index, "task_name": name, "task": name, "mean_query_steps": mean})
-        records = episodes[:1] if name == "task_a" else episodes
-        write_json_atomic(metadata / name / "test_episodes.json", {"task_name": name, "instances": records})
         state_file = f"{name}.parquet"
         (policy_root / state_file).touch()
-        write_json_atomic(
-            metadata / name / "task_history.json",
-            {
-                "episodes": {
-                    row["episode_id"]: {**histories[row["episode_id"]], "observations": state_file}
-                    for row in records
-                }
-            },
-        )
-    (metadata / "task.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        records = [
+            {**ep, "history": {**ep["history"], "states": state_file}}
+            for ep in (episodes[:1] if name == "task_a" else episodes)
+        ]
+        write_json_atomic(meta / "episodes" / f"{name}.json", {"task_name": name, "episodes": records})
+    (meta / "tasks.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
 
     for row in rows:
         name = row["task_name"]
-        dataset = EvaluationDataset.load(name, task_instances_root=metadata.parent)
+        dataset = EvaluationDataset.load(name, eval_root=meta.parent)
         assert (dataset.instruction, dataset.mean_query_steps) == (row["task"], row["mean_query_steps"])
         episode = dataset.episodes[0]
-        assert episode.query_start_scene_file == metadata.parent / episodes[0]["query_start_scene_file"]
+        assert episode.query_start_scene_file == meta.parent / episodes[0]["query_start_scene_file"]
         for ep in dataset.episodes:
             history = TaskHistory(policy_root, ep.history)
             assert history.states == policy_root / f"{name}.parquet"
@@ -120,11 +113,13 @@ def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeyp
         ([], None),
         (["--instance-indices", "1", "--step-multiplier", "1.5", "--num-envs", "2", "--write-video"], [1]),
         (["--instance-indices", "2", "0"], [2, 0]),
+        (["--eval-root", str(meta.parent)], None),
+        (["--task-instances-root", str(meta.parent)], None),
     ]:
         monkeypatch.setattr(sys, "argv", argv + selection)
         eval_cli.main()
         dataset, config, max_steps = runs[-1]
-        assert dataset.root == metadata.parent
+        assert dataset.root == meta.parent
         assert max_steps == (1907 if "--step-multiplier" in selection else 2542)
         assert config.instance_indices == expected
         assert config.num_envs == (2 if "--num-envs" in selection else 1)
@@ -136,7 +131,7 @@ def test_cli_selects_task_bundle_and_indexes_in_manifest_order(tmp_path, monkeyp
         with pytest.raises(SystemExit) as exc:
             eval_cli.main()
         assert exc.value.code == 2
-    assert len(runs) == 3
+    assert len(runs) == 5
 
     monkeypatch.setattr(sys, "argv", argv + ["--max-steps", "42"])
     with pytest.raises(SystemExit):
@@ -155,20 +150,20 @@ def test_invalid_step_multiplier(tmp_path, monkeypatch, value):
 
 @pytest.mark.parametrize("mean", [None, 0, -1, True, "5", float("nan"), float("inf")])
 def test_evaluation_requires_valid_query_mean(tmp_path, mean):
-    metadata = tmp_path / "metadata"
-    metadata.mkdir()
+    meta = tmp_path / "meta"
+    meta.mkdir()
     row = {"task_name": "test", "max_steps": 5}
     if mean is not None:
         row["mean_query_steps"] = mean
-    (metadata / "task.jsonl").write_text(json.dumps(row))
+    (meta / "tasks.jsonl").write_text(json.dumps(row))
     with pytest.raises(ValueError, match="mean_query_steps"):
         EvaluationDataset.load("test", tmp_path)
 
 
 def test_batched_rollout_handles_staggered_completion_metrics_and_video(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluator, "seed_everything", lambda seed: seed)
-    ep0 = EvaluationEpisode("episode_00000100", "A", 1, tmp_path / "q0.json", {"observations": "ep0.parquet"})
-    ep1 = EvaluationEpisode("episode_00000101", "B", 1, tmp_path / "q1.json", {"observations": "ep1.parquet"})
+    ep0 = EvaluationEpisode("episode_00000100", "A", 1, tmp_path / "q0.json", {"states": "ep0.parquet"})
+    ep1 = EvaluationEpisode("episode_00000101", "B", 1, tmp_path / "q1.json", {"states": "ep1.parquet"})
     write_json_atomic(ep0.query_start_scene_file, _fake_snapshot())
     write_json_atomic(ep1.query_start_scene_file, _fake_snapshot())
     dataset = EvaluationDataset("task", tmp_path, "Query", 1, [ep0, ep1])
@@ -295,7 +290,7 @@ def test_resume_runs_only_failed_and_missing_episodes(tmp_path, monkeypatch):
     for episode_id in ids:
         scene_path = scene_dir / f"{episode_id}.json"
         write_json_atomic(scene_path, _fake_snapshot())
-        episodes.append(EvaluationEpisode(episode_id, "A", 10, scene_path, {"observations": f"{episode_id}/states.parquet"}))
+        episodes.append(EvaluationEpisode(episode_id, "A", 10, scene_path, {"states": f"{episode_id}/states.parquet"}))
 
     dataset = EvaluationDataset(
         root=tmp_path,
@@ -395,7 +390,7 @@ def test_multi_rollout_and_shared_output_dir(tmp_path, monkeypatch):
         ep_id = f"episode_{idx:08d}"
         scene_path = scene_dir / f"{ep_id}.json"
         write_json_atomic(scene_path, _fake_snapshot())
-        episodes.append(EvaluationEpisode(ep_id, "A", 10, scene_path, {"observations": f"{ep_id}.parquet"}))
+        episodes.append(EvaluationEpisode(ep_id, "A", 10, scene_path, {"states": f"{ep_id}.parquet"}))
 
     dataset = EvaluationDataset("task", tmp_path, "Query", 1, episodes)
     created_envs = []
